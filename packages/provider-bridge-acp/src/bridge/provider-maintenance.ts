@@ -19,6 +19,7 @@ import {
   versionFrom,
 } from "@bb/provider-bridge-protocol/bridge-kit";
 import { z } from "zod";
+import { readAntigravityUsage } from "./antigravity-usage.js";
 import { readOpenCodeGoUsage } from "./opencode-usage.js";
 
 const execFileAsync = execHostFile;
@@ -399,6 +400,7 @@ export async function getAcpProviderUsage(args: {
   dialectId: string;
   env: NodeJS.ProcessEnv;
 }): Promise<ProviderUsageResult> {
+  if (args.dialectId === "antigravity") return readAntigravityUsage();
   const readUsage =
     args.dialectId === "opencode"
       ? () => readOpenCodeGoUsage(args.env)

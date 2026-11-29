@@ -80,6 +80,9 @@ function normalizedUsage(
             ...(window.limitReached === undefined
               ? {}
               : { limitReached: window.limitReached }),
+            ...(window.burnRatePercentPerHour === undefined
+              ? {}
+              : { burnRatePercentPerHour: window.burnRatePercentPerHour }),
             resetsAt: window.resetsAt || null,
             cost: window.cost ?? null,
           };

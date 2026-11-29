@@ -2,7 +2,7 @@ import type {
   ProviderUsage,
   ProviderUsageResponse,
 } from "@bb/host-daemon-contract";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import { minimalProviderRegistration } from "../helpers/provider-registry.js";
@@ -61,6 +61,119 @@ function handleUsageRequest(
 }
 
 describe("GET /api/v1/system/usage-limits", () => {
+  it("reports Antigravity burn from fresh comparable quota windows", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "antigravity-usage",
+      });
+      harness.deps.providerRegistry.register(
+        minimalProviderRegistration({
+          pluginId: "provider-acp",
+          info: {
+            id: "acp-antigravity",
+            pluginId: "provider-acp",
+            displayName: "Antigravity",
+            logoUrl: null,
+            available: true,
+            maintenance: { health: false, usage: true, installation: false },
+            capabilities: {
+              supportsThreadArchive: false,
+              supportsThreadRename: false,
+              supportsServiceTier: false,
+              supportsNativeUserQuestion: false,
+              supportsFork: false,
+              supportsSessionRewind: false,
+              modelCatalogScope: "workspace",
+              permissionModes: ["full"],
+            },
+            composerActions: [],
+            completedTurnDisplay: "collapse",
+          },
+          serverCapabilities: {
+            reasoningLevels: ["medium"],
+            fork: "none",
+            supportsManualCompaction: false,
+          },
+        }),
+      );
+      const hour = 3_600_000;
+      const start = Date.now();
+      let observedAt = start;
+      let reset = new Date(start + 8 * hour).toISOString();
+      let usedPercent = 20;
+      let id = "models:5h";
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => observedAt);
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle(request) {
+          if (request.command.type !== "provider.usage")
+            return handleUsageRequest(request);
+          return {
+            ok: true,
+            result: {
+              supported: true,
+              usage: {
+                status: "ok",
+                accountEmail: null,
+                planLabel: null,
+                windows: [
+                  {
+                    label: "Model quota",
+                    antigravityBucketId: id,
+                    usedPercent,
+                    resetsAt: reset || null,
+                  },
+                ],
+              },
+            },
+          };
+        },
+      });
+      const read = async (refresh = true) => {
+        const response = await harness.app.request(
+          `/api/v1/system/usage-limits?hostId=${host.id}&providerId=acp-antigravity&refresh=${refresh}`,
+        );
+        expect(response.status).toBe(200);
+        return await readJson(response);
+      };
+      try {
+        const expected = (rate: number | null) => ({
+          "acp-antigravity": {
+            status: "ok",
+            windows: [{ usedPercent, burnRatePercentPerHour: rate }],
+          },
+        });
+        expect(await read()).toMatchObject(expected(null));
+        observedAt += hour * 2;
+        usedPercent = 50;
+        expect(await read()).toMatchObject(expected(15));
+        expect(await read(false)).toMatchObject(expected(15));
+        observedAt += hour;
+        expect(await read()).toMatchObject(expected(0));
+        observedAt += hour;
+        reset = new Date(start + 12 * hour).toISOString();
+        usedPercent = 10;
+        expect(await read()).toMatchObject(expected(null));
+        observedAt += hour;
+        reset = "";
+        expect(await read()).toMatchObject(expected(null));
+        observedAt += hour;
+        reset = new Date(start + 12 * hour).toISOString();
+        expect(await read()).toMatchObject(expected(null));
+        observedAt += hour;
+        id = "other-models:5h";
+        expect(await read()).toMatchObject(expected(null));
+        observedAt += hour;
+        usedPercent = 5;
+        expect(await read()).toMatchObject(expected(null));
+      } finally {
+        responder.unregister();
+        clock.mockRestore();
+      }
+    });
+  });
+
   it("shares concurrent usage requests but refreshes on explicit reload and reconnect", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {

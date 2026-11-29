@@ -59,6 +59,8 @@ export const providerUsageWindowSchema = z
   .object({
     label: z.string().min(1),
     usedPercent: z.number().min(0).max(100),
+    antigravityBucketId: z.string().min(1).optional(),
+    burnRatePercentPerHour: z.number().min(0).nullable().optional(),
     resetsAt: z.string().min(1).nullable(),
     cost: z
       .object({

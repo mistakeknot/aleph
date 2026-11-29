@@ -171,6 +171,10 @@ the same button.
 reuse results for 10 seconds. The SDK equivalent is
 `bb.sdk.system.usageLimits({ refresh: true })`.
 
+Antigravity subscription windows can report `burnRatePercentPerHour`, the
+measured change between comparable quota readings. A null rate means the
+readings did not support a comparison.
+
 Command line: Settings → General → Command line puts the `bb` command on PATH
 on the computer that runs the bb server, so the user, a script, or an agent
 running outside bb (such as Claude Code or Codex) can control bb; threads in bb

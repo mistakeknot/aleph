@@ -20,6 +20,7 @@ const usageWindowSchema = z.object({
   kind: usageWindowKindSchema.default("custom"),
   id: z.string().min(1),
   label: z.string().min(1),
+  burnRatePercentPerHour: z.number().nonnegative().nullable().optional(),
   usedPercent: z
     .number()
     .nonnegative()

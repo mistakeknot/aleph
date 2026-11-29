@@ -129,6 +129,12 @@ export function describeUnavailableUsageBurn(
   return "Insufficient quota data to estimate";
 }
 
+export function describeMeasuredUsageBurn(rate: number | null): string {
+  return rate === null
+    ? "Burn rate unavailable"
+    : `${formatUsageBurnRate(rate)} percentage points/hour`;
+}
+
 export function formatUsageBurnRate(percentPerHour: number): string {
   if (percentPerHour <= 0) return "0";
   if (percentPerHour < 0.05) return "<0.1";
