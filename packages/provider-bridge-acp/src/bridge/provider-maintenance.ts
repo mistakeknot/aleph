@@ -400,7 +400,8 @@ export async function getAcpProviderUsage(args: {
   dialectId: string;
   env: NodeJS.ProcessEnv;
 }): Promise<ProviderUsageResult> {
-  if (args.dialectId === "antigravity") return readAntigravityUsage();
+  if (args.dialectId === "antigravity")
+    return readAntigravityUsage(args.command);
   const readUsage =
     args.dialectId === "opencode"
       ? () => readOpenCodeGoUsage(args.env)

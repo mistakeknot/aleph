@@ -186,9 +186,10 @@ restart is needed.
 For a custom Antigravity provider that runs a wrapper or registry command, set
 `"dialect": "antigravity"` on its existing `customAgents` entry. Entries that
 run `agy` directly are recognized automatically. The selected machine needs
-`agy` on PATH with an active Antigravity subscription sign-in. The read-only
-usage probe runs `agy --print /usage --output-format json` using that host
-profile. Set `"providerUsage": false` to disable the entry's usage feed.
+`agy` 1.5.20 with an active Antigravity subscription sign-in. BB uses the
+configured absolute path for direct launches, or PATH for wrappers. The
+read-only usage probe runs `agy --print /usage --output-format json` using
+that host profile with HTTP proxy settings omitted. Set `"providerUsage": false` to disable the entry's usage feed.
 
 Use the Provider usage settings page, `bb settings usage --refresh --json`,
 or `bb.sdk.system.usageLimits()`. A window's `burnRatePercentPerHour` is a

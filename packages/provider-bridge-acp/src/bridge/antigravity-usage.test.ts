@@ -1,4 +1,5 @@
 import { execPortableFile } from "@bb/process-utils";
+import { resolve } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { getAcpProviderUsage } from "./provider-maintenance.js";
 
@@ -9,46 +10,49 @@ vi.mock("@bb/process-utils", async (importOriginal) => ({
 
 afterEach(() => vi.resetAllMocks());
 
-const readUsage = () =>
+const readUsage = (command = "agy-wrapper") =>
   getAcpProviderUsage({
     maintenance: undefined,
-    command: "agy-wrapper",
+    command,
     dialectId: "antigravity",
     env: { GOOGLE_API_KEY: "synthetic-key" },
   });
 
 it("reads bounded native CLI output and returns only shaped subscription quota", async () => {
-  vi.mocked(execPortableFile).mockResolvedValue({
-    stdout: JSON.stringify({
-      account: "synthetic@example.test",
-      command: {
-        data: {
-          groups: [
-            {
-              buckets: [
-                {
-                  id: "models",
-                  name: "Model quota",
-                  description: "discarded",
-                  window: "5h",
-                  remaining_fraction: 0.75,
-                  reset_time: "2030-01-01T00:00:00Z",
-                },
-                {
-                  id: "broken",
-                  name: "Invalid",
-                  window: "5h",
-                  remaining_fraction: -1,
-                },
-              ],
-            },
-          ],
+  const configuredCommand = resolve("synthetic-antigravity", "agy");
+  vi.mocked(execPortableFile)
+    .mockResolvedValueOnce({ stdout: "agy 1.5.20\n", stderr: "" })
+    .mockResolvedValue({
+      stdout: JSON.stringify({
+        account: "synthetic@example.test",
+        command: {
+          data: {
+            groups: [
+              {
+                buckets: [
+                  {
+                    id: "models",
+                    name: "Model quota",
+                    description: "discarded",
+                    window: "5h",
+                    remaining_fraction: 0.75,
+                    reset_time: "2030-01-01T00:00:00Z",
+                  },
+                  {
+                    id: "broken",
+                    name: "Invalid",
+                    window: "5h",
+                    remaining_fraction: -1,
+                  },
+                ],
+              },
+            ],
+          },
         },
-      },
-    }),
-    stderr: "discarded stderr",
-  });
-  expect(await readUsage()).toEqual({
+      }),
+      stderr: "discarded stderr",
+    });
+  expect(await readUsage(configuredCommand)).toEqual({
     supported: true,
     usage: {
       status: "ok",
@@ -65,7 +69,7 @@ it("reads bounded native CLI output and returns only shaped subscription quota",
     },
   });
   expect(execPortableFile).toHaveBeenCalledWith(
-    "agy",
+    configuredCommand,
     ["--print", "/usage", "--output-format", "json"],
     expect.objectContaining({ timeout: 15_000, maxBuffer: 1_048_576 }),
   );
@@ -75,10 +79,12 @@ it("reads bounded native CLI output and returns only shaped subscription quota",
 });
 
 it("returns a generic error when agy returns unusable output", async () => {
-  vi.mocked(execPortableFile).mockResolvedValue({
-    stdout: "synthetic confidential error",
-    stderr: "",
-  });
+  vi.mocked(execPortableFile)
+    .mockResolvedValueOnce({ stdout: "agy 1.5.20\n", stderr: "" })
+    .mockResolvedValue({
+      stdout: "synthetic confidential error",
+      stderr: "",
+    });
   expect(await readUsage()).toMatchObject({
     supported: true,
     usage: {
@@ -86,4 +92,21 @@ it("returns a generic error when agy returns unusable output", async () => {
       message: "Antigravity subscription usage could not be read.",
     },
   });
+});
+
+it("does not send a slash command to an unverified CLI version", async () => {
+  vi.mocked(execPortableFile).mockResolvedValue({
+    stdout: "agy 1.5.19\n",
+    stderr: "",
+  });
+  expect(await readUsage()).toMatchObject({
+    supported: true,
+    usage: { status: "error" },
+  });
+  expect(execPortableFile).toHaveBeenCalledTimes(1);
+  expect(execPortableFile).toHaveBeenCalledWith(
+    "agy",
+    ["--version"],
+    expect.anything(),
+  );
 });

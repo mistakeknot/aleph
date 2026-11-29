@@ -4,6 +4,7 @@ import type {
   ProviderUsageWindow,
 } from "@bb/provider-bridge-protocol";
 import { homedir } from "node:os";
+import { basename, isAbsolute } from "node:path";
 import { z } from "zod";
 
 const usageOutputSchema = z.object({
@@ -36,19 +37,29 @@ const bucketSchema = z.object({
   reset_time: z.iso.datetime({ offset: true }).nullish().catch(null),
 });
 
-function unavailable(): ProviderUsageResult {
+function unavailable(
+  message = "Antigravity subscription usage could not be read.",
+): ProviderUsageResult {
   return {
     supported: true,
     usage: {
       status: "error",
-      message: "Antigravity subscription usage could not be read.",
+      message,
       accountEmail: null,
       planLabel: null,
     },
   };
 }
 
-export async function readAntigravityUsage(): Promise<ProviderUsageResult> {
+export async function readAntigravityUsage(
+  launchCommand: string | null,
+): Promise<ProviderUsageResult> {
+  const command =
+    launchCommand !== null &&
+    isAbsolute(launchCommand) &&
+    /^agy(?:\.exe)?$/u.test(basename(launchCommand))
+      ? launchCommand
+      : "agy";
   const {
     PATH,
     PATHEXT,
@@ -66,38 +77,46 @@ export async function readAntigravityUsage(): Promise<ProviderUsageResult> {
     TMP,
     LANG,
   } = process.env;
+  const options = {
+    cwd: homedir(),
+    env: {
+      PATH,
+      PATHEXT,
+      HOME,
+      USERPROFILE,
+      APPDATA,
+      LOCALAPPDATA,
+      SystemRoot,
+      XDG_CONFIG_HOME,
+      XDG_DATA_HOME,
+      XDG_CACHE_HOME,
+      XDG_RUNTIME_DIR,
+      TMPDIR,
+      TEMP,
+      TMP,
+      LANG,
+      HTTP_PROXY: "",
+      HTTPS_PROXY: "",
+      NO_PROXY: "",
+      http_proxy: "",
+      https_proxy: "",
+      no_proxy: "",
+    },
+    timeout: 15_000,
+    maxBuffer: 1_048_576,
+  };
   try {
+    const version = await execPortableFile(command, ["--version"], {
+      ...options,
+      timeout: 3_000,
+    });
+    if (!/(?<![\w.-])v?1\.5\.20(?![\w.+-])/u.test(version.stdout.trim())) {
+      return unavailable("Antigravity subscription usage requires agy 1.5.20.");
+    }
     const { stdout } = await execPortableFile(
-      "agy",
+      command,
       ["--print", "/usage", "--output-format", "json"],
-      {
-        cwd: homedir(),
-        env: {
-          PATH,
-          PATHEXT,
-          HOME,
-          USERPROFILE,
-          APPDATA,
-          LOCALAPPDATA,
-          SystemRoot,
-          XDG_CONFIG_HOME,
-          XDG_DATA_HOME,
-          XDG_CACHE_HOME,
-          XDG_RUNTIME_DIR,
-          TMPDIR,
-          TEMP,
-          TMP,
-          LANG,
-          HTTP_PROXY: "",
-          HTTPS_PROXY: "",
-          NO_PROXY: "",
-          http_proxy: "",
-          https_proxy: "",
-          no_proxy: "",
-        },
-        timeout: 15_000,
-        maxBuffer: 1_048_576,
-      },
+      options,
     );
     const output = usageOutputSchema.parse(JSON.parse(stdout));
     const buckets = new Map<string, ProviderUsageWindow | null>();
