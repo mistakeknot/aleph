@@ -215,11 +215,30 @@ function deleteThreadSearchSegmentById(
   db.delete(threadSearchSegments).where(eq(threadSearchSegments.id, id)).run();
 }
 
+function capThreadSearchSegmentText(
+  sourceKind: ThreadSearchSourceKind,
+  text: string,
+): string {
+  if (
+    isThreadSearchTitleSourceKind(sourceKind) ||
+    text.length <= THREAD_SEARCH_SEGMENT_READ_MAX_CHARS
+  ) {
+    return text;
+  }
+  const end = isHighSurrogate(text, THREAD_SEARCH_SEGMENT_READ_MAX_CHARS - 1)
+    ? THREAD_SEARCH_SEGMENT_READ_MAX_CHARS - 1
+    : THREAD_SEARCH_SEGMENT_READ_MAX_CHARS;
+  return text.slice(0, end);
+}
+
 function upsertThreadSearchSegment(
   db: ThreadWriteConnection,
   args: UpsertThreadSearchSegmentArgs,
 ): void {
-  const searchableText = args.text.trim();
+  const searchableText = capThreadSearchSegmentText(
+    args.sourceKind,
+    args.text.trim(),
+  );
   if (searchableText.length === 0) {
     deleteThreadSearchSegmentById(db, args.id);
     return;
@@ -268,7 +287,10 @@ export function upsertThreadSearchSegmentBatch(
   args: { segments: readonly UpsertThreadSearchSegmentInput[]; updatedAt: number },
 ): void {
   const segments = args.segments.flatMap((segment) => {
-    const text = segment.text.trim();
+    const text = capThreadSearchSegmentText(
+      segment.sourceKind,
+      segment.text.trim(),
+    );
     return text.length === 0
       ? []
       : [
