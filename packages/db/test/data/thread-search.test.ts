@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
   encodeClientTurnRequestIdNumber,
@@ -22,6 +23,7 @@ import {
   pinThread,
   searchThreadsWithPendingInteractionState,
   updateThread,
+  upsertThreadSearchSegmentBatch,
   upsertThreadSearchSegments,
 } from "../../src/data/threads.js";
 import { createMigratedConnection } from "../../src/testing.js";
@@ -50,6 +52,24 @@ function setup(): SetupResult {
 
 function closeConnection(db: ReturnType<typeof createConnection>): void {
   db.$client.close();
+}
+
+function insertLegacyOversizedSearchSegment(
+  db: ReturnType<typeof createConnection>,
+  args: { threadId: string; sourceKey: string; text: string },
+): void {
+  db.run(sql`INSERT INTO thread_search_segments
+    (id, thread_id, source_kind, source_key, source_seq, text, created_at, updated_at)
+    VALUES (
+      ${`${args.threadId}:user_message:${args.sourceKey}`},
+      ${args.threadId},
+      'user_message',
+      ${args.sourceKey},
+      1,
+      ${args.text},
+      1,
+      1
+    )`);
 }
 
 function runThreadSearchMigrationFiles(
@@ -1192,16 +1212,10 @@ describe("thread search data", () => {
       const text = `${head}hugeneedle ${filler.repeat(
         Math.ceil(LARGE_SEGMENT_CHARS / filler.length),
       )}`;
-      upsertThreadSearchSegments(db, {
-        segments: [
-          {
-            threadId: thread.id,
-            sourceKind: "user_message",
-            sourceKey: "event:1",
-            sourceSeq: 1,
-            text,
-          },
-        ],
+      insertLegacyOversizedSearchSegment(db, {
+        threadId: thread.id,
+        sourceKey: "event:1",
+        text,
       });
 
       const normalizeSpy = vi.spyOn(String.prototype, "normalize");
@@ -1236,6 +1250,104 @@ describe("thread search data", () => {
     }
   });
 
+  it("caps the indexed text of very large segments at insert", () => {
+    const { db, project } = setup();
+    try {
+      const filler = "lorem ipsum dolor sit amet ";
+      const text = `capheadneedle ${filler.repeat(
+        Math.ceil(LARGE_SEGMENT_CHARS / filler.length),
+      )} captailneedle`;
+      const writers = [
+        (threadId: string) =>
+          upsertThreadSearchSegments(db, {
+            segments: [
+              {
+                threadId,
+                sourceKind: "user_message",
+                sourceKey: "event:1",
+                sourceSeq: 1,
+                text,
+              },
+            ],
+          }),
+        (threadId: string) =>
+          upsertThreadSearchSegmentBatch(db, {
+            updatedAt: 1,
+            segments: [
+              {
+                threadId,
+                sourceKind: "user_message",
+                sourceKey: "event:1",
+                sourceSeq: 1,
+                text,
+              },
+            ],
+          }),
+      ];
+      for (const [index, write] of writers.entries()) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: `Capped segment thread ${index}`,
+        });
+        write(thread.id);
+      }
+
+      const stored = db.all<{ length: number }>(
+        sql`SELECT length(text) AS length FROM thread_search_segments
+          WHERE source_kind = 'user_message'`,
+      );
+      expect(stored.map((row) => row.length)).toEqual([
+        SEARCH_SEGMENT_READ_MAX_CHARS,
+        SEARCH_SEGMENT_READ_MAX_CHARS,
+      ]);
+      const headResults = searchThreadsWithPendingInteractionState(db, {
+        query: "capheadneedle",
+        limitPerGroup: 20,
+      });
+      expect(headResults.active.results).toHaveLength(writers.length);
+      const tailResults = searchThreadsWithPendingInteractionState(db, {
+        query: "captailneedle",
+        limitPerGroup: 20,
+      });
+      expect(tailResults.active.results).toHaveLength(0);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("never splits a surrogate pair when capping indexed text", () => {
+    const { db, project } = setup();
+    try {
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title: "Capped surrogate thread",
+      });
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: `${"a".repeat(SEARCH_SEGMENT_READ_MAX_CHARS - 1)}\u{1F600} tail`,
+          },
+        ],
+      });
+
+      const stored = db.all<{ text: string }>(
+        sql`SELECT text FROM thread_search_segments
+          WHERE source_kind = 'user_message'`,
+      );
+      expect(stored[0]?.text).toBe(
+        "a".repeat(SEARCH_SEGMENT_READ_MAX_CHARS - 1),
+      );
+    } finally {
+      closeConnection(db);
+    }
+  });
+
   it("reads a bounded prefix of very large segments from the database", () => {
     const { db, project } = setup();
     try {
@@ -1248,16 +1360,10 @@ describe("thread search data", () => {
       const text = `readneedle ${filler.repeat(
         Math.ceil(LARGE_SEGMENT_CHARS / filler.length),
       )}`;
-      upsertThreadSearchSegments(db, {
-        segments: [
-          {
-            threadId: thread.id,
-            sourceKind: "user_message",
-            sourceKey: "event:1",
-            sourceSeq: 1,
-            text,
-          },
-        ],
+      insertLegacyOversizedSearchSegment(db, {
+        threadId: thread.id,
+        sourceKey: "event:1",
+        text,
       });
 
       const allSpy = vi.spyOn(db, "all");
@@ -1316,16 +1422,10 @@ describe("thread search data", () => {
           providerId: "codex",
           title: `Embedded NUL thread ${testCase.name}`,
         });
-        upsertThreadSearchSegments(db, {
-          segments: [
-            {
-              threadId: thread.id,
-              sourceKind: "user_message",
-              sourceKey: `event:${index + 1}`,
-              sourceSeq: 1,
-              text: testCase.text,
-            },
-          ],
+        insertLegacyOversizedSearchSegment(db, {
+          threadId: thread.id,
+          sourceKey: `event:${index + 1}`,
+          text: testCase.text,
         });
       }
 
@@ -1431,16 +1531,10 @@ describe("thread search data", () => {
         providerId: "codex",
         title: "Far match thread",
       });
-      upsertThreadSearchSegments(db, {
-        segments: [
-          {
-            threadId: thread.id,
-            sourceKind: "user_message",
-            sourceKey: "event:1",
-            sourceSeq: 1,
-            text: `${"word ".repeat(400_000)}farneedle tail`,
-          },
-        ],
+      insertLegacyOversizedSearchSegment(db, {
+        threadId: thread.id,
+        sourceKey: "event:1",
+        text: `${"word ".repeat(400_000)}farneedle tail`,
       });
 
       const normalizeSpy = vi.spyOn(String.prototype, "normalize");
