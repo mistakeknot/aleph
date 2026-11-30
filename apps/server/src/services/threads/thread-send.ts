@@ -105,6 +105,7 @@ type SendThreadMessagePayload = SendMessageRequest &
 
 interface SendThreadMessageArgs {
   beforeAppendInTransaction?: SendThreadMessageTransactionPreflight;
+  requireNewTurn?: true;
   /**
    * Present only when this send re-submits a failed turn. Marks the turn event
    * as attempt N of an earlier request, which is what makes the next failure's
@@ -820,6 +821,7 @@ async function sendHotThreadMessageWithoutContextClear(
       : await prepareReadyThreadTurnCommand(deps, {
           ...commandArgs,
           mayJoinRunningTurn:
+            args.requireNewTurn !== true &&
             payload.mode !== "start" &&
             args.retryOf === undefined &&
             !hasCommandMention(input),

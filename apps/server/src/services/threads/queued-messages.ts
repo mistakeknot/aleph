@@ -38,6 +38,7 @@ import {
   type QueuedThreadMessageExecution,
   type QueuedThreadMessageGroupClaimPolicy,
   type QueuedThreadMessageGroupEligibility,
+  type QueuedThreadMessageRow,
 } from "@bb/db";
 import {
   flattenPromptInputGroups,
@@ -134,6 +135,36 @@ interface SendClaimedQueuedMessageForThreadArgs {
   queuedMessages: ClaimedQueuedMessage[];
   sendNow: boolean;
   thread: Thread;
+  automaticNoticeBatch?: boolean;
+}
+
+const MAX_QUEUED_NOTICE_BATCH_SIZE = 32;
+
+function isBatchableQueuedNotice(row: QueuedThreadMessageRow): boolean {
+  if (
+    row.deliveryMode !== "queue" ||
+    row.groupWithNext ||
+    row.payloadKind !== "inline" ||
+    row.origin !== null ||
+    row.originPluginId !== null ||
+    row.requestedByInitiator !== null ||
+    row.requestedByThreadId !== null ||
+    row.systemNotice !== null ||
+    row.sendAt !== null ||
+    parseStoredQueuedThreadMessageWaitingOn(row)?.kind !== "thread-busy"
+  ) {
+    return false;
+  }
+  const { wakeCause, content } = toThreadQueuedMessage(row);
+  const [block] = content;
+  return (
+    content.length === 1 &&
+    block?.type === "text" &&
+    block.mentions.length === 0 &&
+    (wakeCause === "review" ||
+      wakeCause === "merge" ||
+      (wakeCause === "unknown" && block.text.startsWith("[sonnerie] ")))
+  );
 }
 
 export function createAutomaticQueuedMessageGroupEligibility(
@@ -1028,6 +1059,7 @@ async function sendPinnedClaimedQueuedMessageForThread(
       claimed: args.queuedMessages,
       respectManualStopPause: respectsManualStopPause(args),
       sendNow: args.sendNow,
+      ...(args.automaticNoticeBatch ? { automaticNoticeBatch: true } : {}),
     },
     queuePayload: queuedMessage.payload,
     pluginSubmission: null,
@@ -1220,6 +1252,12 @@ export async function sendNextQueuedMessageIfPresent(
       retryingFailure: false,
       thread: initialThread,
     }),
+    initialThread.status === "idle"
+      ? {
+          accepts: isBatchableQueuedNotice,
+          limit: MAX_QUEUED_NOTICE_BATCH_SIZE,
+        }
+      : undefined,
   );
   if (!nextQueuedMessages) {
     return false;
@@ -1241,6 +1279,9 @@ export async function sendNextQueuedMessageIfPresent(
         queuedMessages: nextQueuedMessages,
         sendNow: false,
         thread,
+        automaticNoticeBatch:
+          nextQueuedMessages.length > 1 &&
+          nextQueuedMessages.every(isBatchableQueuedNotice),
       }),
     );
   } catch (error) {

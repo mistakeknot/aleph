@@ -1829,6 +1829,10 @@ export function claimNextQueuedThreadMessageGroup(
   notifier: DbNotifier,
   threadId: string,
   isGroupEligible: QueuedThreadMessageGroupEligibility,
+  batch?: {
+    accepts: (row: QueuedThreadMessageRow) => boolean;
+    limit: number;
+  },
 ): ClaimedQueuedThreadMessageRow[] | null {
   const claimedQueuedMessages = runAllOrNoneClaim(() =>
     db.transaction(
@@ -1846,29 +1850,49 @@ export function claimNextQueuedThreadMessageGroup(
         const queuedMessages = listQueuedThreadMessages(tx, threadId);
         const pauseOrdinaryMessages = isThreadQueueAutoSendPaused(tx, threadId);
         const now = Date.now();
-        const drainableGroups = partitionQueuedMessageGroups(
-          queuedMessages,
-        ).filter((rows) => rows.some(isIdleDrainableQueuedMessage));
+        const groups = partitionQueuedMessageGroups(queuedMessages);
+        const drainableGroups = groups.filter((rows) =>
+          rows.some(isIdleDrainableQueuedMessage),
+        );
+        const canClaim = (rows: readonly QueuedThreadMessageRow[]) =>
+          isGroupEligible(rows) &&
+          isAutomaticQueuedThreadMessageGroupClaimAllowed(
+            rows,
+            pauseOrdinaryMessages,
+            false,
+            now,
+          );
         const editHeldIndex = drainableGroups.findIndex((rows) =>
           isQueuedThreadMessageGroupEditHeld(rows, now),
         );
         const group =
           drainableGroups
             .slice(0, editHeldIndex === -1 ? undefined : editHeldIndex)
-            .find(
-              (rows) =>
-                isGroupEligible(rows) &&
-                isAutomaticQueuedThreadMessageGroupClaimAllowed(
-                  rows,
-                  pauseOrdinaryMessages,
-                  false,
-                  now,
-                ),
-            ) ?? null;
+            .find(canClaim) ?? null;
         if (group === null) {
           return null;
         }
-        return claimQueuedThreadMessagesInTransaction(tx, group);
+        const lead = group[0];
+        if (!batch || group.length !== 1 || !lead || !batch.accepts(lead)) {
+          return claimQueuedThreadMessagesInTransaction(tx, group);
+        }
+        const batchRows = [lead];
+        for (let i = groups.indexOf(group) + 1; i < groups.length; i += 1) {
+          const next = groups[i]!;
+          const row = next[0];
+          if (
+            batchRows.length >= batch.limit ||
+            next.length !== 1 ||
+            !row ||
+            !queuedMessageGroupingEnvelopeMatches(lead, row) ||
+            !batch.accepts(row) ||
+            !canClaim(next)
+          ) {
+            break;
+          }
+          batchRows.push(row);
+        }
+        return claimQueuedThreadMessagesInTransaction(tx, batchRows);
       },
       { behavior: "immediate" },
     ),
