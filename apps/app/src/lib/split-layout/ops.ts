@@ -129,16 +129,18 @@ function insertPane(
   targetPaneId: string,
   side: SplitSide,
   pane: PaneNode,
+  fraction?: number,
 ): LayoutNode {
   if (root.type === "pane") {
     if (root.paneId !== targetPaneId) {
       return root;
     }
     const paneComesFirst = side === "left" || side === "top";
+    const newSize = fraction ?? 0.5;
     return {
       type: "split",
       dir: splitDirection(side),
-      sizes: [0.5, 0.5],
+      sizes: paneComesFirst ? [newSize, 1 - newSize] : [1 - newSize, newSize],
       children: paneComesFirst ? [pane, root] : [root, pane],
     };
   }
@@ -154,7 +156,14 @@ function insertPane(
         : directTargetIndex + 1;
     const children = [...root.children];
     children.splice(insertionIndex, 0, pane);
-    return { ...root, children, sizes: equalSizes(children.length) };
+    const sizes = equalSizes(children.length);
+    if (fraction !== undefined && sizes.length * MIN_SIZE <= 1) {
+      const otherCount = sizes.length - 1;
+      const newSize = Math.min(fraction, 1 - otherCount * MIN_SIZE);
+      sizes.fill((1 - newSize) / otherCount);
+      sizes[insertionIndex] = newSize;
+    }
+    return { ...root, children, sizes };
   }
 
   const targetChildIndex = root.children.findIndex(
@@ -167,7 +176,7 @@ function insertPane(
     ...root,
     children: root.children.map((child, index) =>
       index === targetChildIndex
-        ? insertPane(child, targetPaneId, side, pane)
+        ? insertPane(child, targetPaneId, side, pane, fraction)
         : child,
     ),
   };
@@ -178,6 +187,7 @@ export function splitPane(
   targetPaneId: string,
   side: SplitSide,
   content: PaneContent,
+  newPaneFraction?: number,
 ): SplitLayout {
   if (
     countPanes(layout.root) >= MAX_PANES ||
@@ -190,8 +200,12 @@ export function splitPane(
     paneId: nextPaneId(layout.root),
     content,
   };
+  const fraction =
+    typeof newPaneFraction === "number" && Number.isFinite(newPaneFraction)
+      ? clampSplitPairFraction(newPaneFraction)
+      : undefined;
   return {
-    root: insertPane(layout.root, targetPaneId, side, pane),
+    root: insertPane(layout.root, targetPaneId, side, pane, fraction),
     focusedPaneId: pane.paneId,
   };
 }

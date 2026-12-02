@@ -80,6 +80,7 @@ export function useBbNavigate(): BbNavigate {
             projectId,
             threadId,
             isCompact,
+            splitFraction: options.splitFraction,
           });
           return;
         }

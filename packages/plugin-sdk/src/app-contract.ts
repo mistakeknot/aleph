@@ -1919,8 +1919,14 @@ export interface PluginSidebarThreadActions {
    * at the pane cap — and falls back to plain navigation where splits are off.
    * Opening also expands the thread's conversation if the secondary panel had
    * collapsed it, as bb's own row does.
+   * With `split: true`, a finite `splitFraction` requests the share of the
+   * horizontal split group for a newly created right pane, subject to native
+   * size bounds. Omit it for the default sizing.
    */
-  open(threadId: string, options?: { split?: boolean }): void;
+  open(
+    threadId: string,
+    options?: { split?: boolean; splitFraction?: number },
+  ): void;
   /**
    * Go to the new-thread screen. Passing `projectId` also makes that project
    * the composer's selection, so the thread is created where you asked.
@@ -5548,8 +5554,14 @@ export interface BbNavigate {
    * split by default, focus when already open, replace at the pane cap) and
    * falls back to plain navigation where splits are off. Opening also expands
    * the thread's conversation if the side panel had collapsed it.
+   * With `split: true`, a finite `splitFraction` requests the share of the
+   * horizontal split group for a newly created right pane, subject to native
+   * size bounds. Omit it for the default sizing.
    */
-  toThread(threadId: string, options?: { split?: boolean }): void;
+  toThread(
+    threadId: string,
+    options?: { split?: boolean; splitFraction?: number },
+  ): void;
   toProject(projectId: string): void;
   /**
    * Navigate to one of this plugin's own nav panels by its `path`.

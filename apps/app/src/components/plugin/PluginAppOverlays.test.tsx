@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
+import { createStore, Provider } from "jotai";
 import {
   act,
   cleanup,
@@ -14,6 +16,8 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
+import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
+import { splitLayoutAtom } from "@/lib/split-layout/atoms";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
@@ -29,6 +33,11 @@ import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { PluginAppOverlays } from "./PluginAppOverlays";
 import { makePluginRegistrationSet as registrationSet } from "@/test/fixtures/plugins";
 import { LocationProbe } from "@/test/location-probe";
+import {
+  makeProjectWithThreadsResponse,
+  makeSidebarBootstrapResponse,
+} from "@/test/fixtures/projects";
+import { createSinglePaneLayout } from "@/views/thread-detail/splitThreadNavigation";
 
 vi.mock("@/components/dialogs/ThreadDeleteDialog", () => ({
   ThreadDeleteDialog: () => null,
@@ -111,6 +120,84 @@ afterEach(() => {
 });
 
 describe("PluginAppOverlays", () => {
+  it.each(
+    (["sidebar", "navigate"] as const).flatMap((surface) => [
+      { surface, options: { split: true, splitFraction: 1 / 3 }, right: 1 / 3 },
+      { surface, options: { split: true }, right: 0.5 },
+      { surface, options: { splitFraction: 1 / 3 }, right: null },
+    ]),
+  )(
+    "opens a thread through $surface with $options",
+    ({ surface, options, right }) => {
+      function OpenThread() {
+        const actions = useSidebarThreadActions();
+        const { toThread } = useBbNavigate();
+        const open = surface === "sidebar" ? actions.open : toThread;
+        return (
+          <button type="button" onClick={() => open("thr_2", options)}>
+            Open thread
+          </button>
+        );
+      }
+      setPluginSlotRegistrations(
+        "office",
+        registrationSet({
+          appOverlays: [{ id: "widget", component: OpenThread }],
+        }),
+      );
+      const queryClient = new QueryClient();
+      queryClient.setQueryData(
+        sidebarNavigationQueryKey(),
+        makeSidebarBootstrapResponse({
+          projects: [
+            makeProjectWithThreadsResponse({
+              id: "proj_1",
+              threads: [
+                makeThreadListEntry({ id: "thr_2", projectId: "proj_1" }),
+              ],
+            }),
+          ],
+        }),
+      );
+      const store = createStore();
+      const initial = createSinglePaneLayout({
+        projectId: "proj_1",
+        threadId: "thr_1",
+      });
+      store.set(splitLayoutAtom, initial);
+
+      render(
+        <Provider store={store}>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={["/projects/proj_1/threads/thr_1"]}>
+              <RouteNavigationProvider>
+                <ThreadActionsProvider>
+                  <PluginAppOverlays />
+                  <LocationProbe />
+                </ThreadActionsProvider>
+              </RouteNavigationProvider>
+            </MemoryRouter>
+          </QueryClientProvider>
+        </Provider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Open thread" }));
+      expect(screen.getByTestId("location").textContent).toBe(
+        "/projects/proj_1/threads/thr_2",
+      );
+      const root = store.get(splitLayoutAtom)?.root;
+      if (right === null) {
+        expect(root).toEqual(initial.root);
+      } else {
+        expect(root).toMatchObject({
+          type: "split",
+          sizes: [1 - right, right],
+          children: [initial.root, { content: { threadId: "thr_2" } }],
+        });
+      }
+    },
+  );
+
   it("does not render an existing overlay when another one registers", () => {
     const firstRender = vi.fn();
     function First() {
