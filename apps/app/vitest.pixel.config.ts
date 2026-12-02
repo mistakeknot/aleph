@@ -8,6 +8,7 @@ export default defineWorkspaceTestConfig({
     },
   },
   test: {
+    css: { include: [/\/lib\/themes\/.*\.css\?raw$/] },
     silent: "passed-only",
     name: "@bb/app:pixel",
     environment: "node",
