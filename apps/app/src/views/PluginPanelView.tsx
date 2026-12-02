@@ -2,6 +2,7 @@ import { PageShell } from "@/components/ui/page-shell.js";
 import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
 import { usePluginFrontendsSettled } from "@/lib/plugin-frontend-boot-state";
+import { usePluginPanelActivationId } from "@/lib/plugin-panel-activation";
 import { usePluginSlotKind } from "@/lib/plugin-slots";
 
 interface PluginPanelViewProps {
@@ -16,6 +17,7 @@ export function PluginPanelView({
   subPath,
 }: PluginPanelViewProps) {
   const navPanels = usePluginSlotKind("navPanels");
+  const activationId = usePluginPanelActivationId(pluginId, panelPath);
   const pluginsSettled = usePluginFrontendsSettled();
   const panel =
     navPanels.find(
@@ -52,7 +54,12 @@ export function PluginPanelView({
         slotKind="navPanel"
         slotId={panel.id}
       >
-        <panel.component subPath={subPath} />
+        <panel.component
+          subPath={subPath}
+          {...(activationId === undefined
+            ? {}
+            : { experimental_activationId: activationId })}
+        />
       </PluginSlotMount>
     </div>
   );

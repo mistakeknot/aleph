@@ -165,6 +165,13 @@ export interface PluginNavPanelProps {
    * panel-internal history.
    */
   subPath: string;
+  /**
+   * The latest explicit current-view sidebar or palette activation of this
+   * panel body in this renderer. Absent before the first activation. Advances
+   * even on the same route and survives body remounts. Experimental: see
+   * docs/api_to_audit.md.
+   */
+  readonly experimental_activationId?: number;
 }
 
 /**

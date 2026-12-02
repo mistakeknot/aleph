@@ -93,6 +93,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "PluginNavPanelRegistration",
           "PluginNavPanelRegistration.experimental_sidebar",
           "PluginNavPanelProps",
+          "PluginNavPanelProps.experimental_activationId",
           "ExperimentalBadge",
           "ExperimentalBadgeTone",
           "ExperimentalFixedTabTargetContract",
