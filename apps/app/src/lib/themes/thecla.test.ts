@@ -23,7 +23,7 @@ describe("thecla theme", () => {
     expect(theclaThemeCss).toMatch(
       /url\("\/api\/v1\/system\/fonts\/ioskeley-mono\.woff2"\)\s*format\("woff2"\)/,
     );
-    expect(theclaThemeCss).toContain(
+    expect(theclaThemeCss.replace(/\s+/g, " ")).toContain(
       '--font-sans: "Ioskeley Mono", Iosevka, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;',
     );
   });
