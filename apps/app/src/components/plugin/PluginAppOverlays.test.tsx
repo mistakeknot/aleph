@@ -131,10 +131,18 @@ describe("PluginAppOverlays", () => {
     ({ surface, options, right }) => {
       function OpenThread() {
         const actions = useSidebarThreadActions();
-        const { toThread } = useBbNavigate();
+        const { toThread, experimental_supportsThreadSplitFraction } =
+          useBbNavigate();
         const open = surface === "sidebar" ? actions.open : toThread;
         return (
-          <button type="button" onClick={() => open("thr_2", options)}>
+          <button
+            type="button"
+            disabled={
+              surface === "navigate" &&
+              !experimental_supportsThreadSplitFraction
+            }
+            onClick={() => open("thr_2", options)}
+          >
             Open thread
           </button>
         );

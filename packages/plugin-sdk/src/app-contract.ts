@@ -5549,6 +5549,8 @@ export interface BbContext {
 }
 
 export interface BbNavigate {
+  /** Present when `toThread` supports `splitFraction`. Experimental: see docs/api_to_audit.md. */
+  readonly experimental_supportsThreadSplitFraction?: true;
   /**
    * Open a thread. `split: true` applies bb's split placement rules (a right
    * split by default, focus when already open, replace at the pane cap) and
