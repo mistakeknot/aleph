@@ -1714,6 +1714,32 @@ with this field.
    and confirm error states for unknown SHAs and paths missing at the
    revision.
 
+## Nav panel activation (`PluginNavPanelProps.experimental_activationId`)
+
+The nav panel body receives a positive, renderer-local counter for the most
+recent explicit activation of its panel. It starts absent and advances on
+current-view sidebar activation or a plugin page palette action, even when
+the panel is already open. Passive navigation, pane close, and body
+remounts preserve the counter.
+
+**Core callers.** The stock sidebar navigation model and generated plugin page
+palette actions use the shared plugin panel activation path.
+
+**Audit before stabilizing.** Verify that plugin consumers handle absent and
+previously consumed IDs and that same-route activation survives pane remounts.
+
+## Split sizing discovery (`BbNavigate.experimental_supportsThreadSplitFraction`)
+
+The marker is `true` when `BbNavigate.toThread` accepts `splitFraction` for
+new right splits. Older hosts omit it. Bare `split: true` uses the native
+default size on either host.
+
+**Core callers.** Both plugin navigation entrypoints use
+`openThreadInSplit`, the native action also used by the thread search palette.
+
+**Audit before stabilizing.** Confirm cross-version behavior with a plugin
+that checks the marker on both a supporting host and an older host.
+
 ## Terminal navigation (`BbNavigate.experimental_openTerminal`)
 
 Shows a terminal the plugin created with `useSdk().terminals.create` in the

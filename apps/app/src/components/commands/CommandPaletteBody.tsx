@@ -21,6 +21,7 @@ import {
   type RankedPaletteAction,
 } from "@/lib/command-palette/palette-ranking";
 import { usePluginSlotKind } from "@/lib/plugin-slots";
+import { useActivatePluginPanel } from "@/lib/plugin-panel-activation";
 import { buildSettingsPaletteActions } from "@/lib/command-palette/palette-settings-actions";
 import { buildPluginPagePaletteActions } from "@/lib/command-palette/palette-plugin-page-actions";
 import {
@@ -62,6 +63,7 @@ export function CommandPaletteBody({
   onChoose,
 }: CommandPaletteBodyProps) {
   const navigate = useNavigate();
+  const activatePanel = useActivatePluginPanel();
   const isCompactViewport = useIsCompactViewport();
   const listId = useId();
   const optionIdPrefix = useId();
@@ -96,10 +98,10 @@ export function CommandPaletteBody({
   const pluginPageActions = useMemo(
     () =>
       buildPluginPagePaletteActions({
-        navigate: (path) => void navigate(path),
+        activatePanel,
         panels: navPanels,
       }),
-    [navigate, navPanels],
+    [activatePanel, navPanels],
   );
   const navigateToPath = useCallback(
     (path: string) => void navigate(path),

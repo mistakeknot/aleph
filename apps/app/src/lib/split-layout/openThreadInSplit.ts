@@ -26,6 +26,7 @@ interface OpenThreadInSplitArgs {
   projectId: string;
   threadId: string;
   isCompact: boolean;
+  splitFraction?: number;
   state?: Record<string, unknown>;
 }
 
@@ -35,6 +36,7 @@ export function openThreadInSplit({
   projectId,
   threadId,
   isCompact,
+  splitFraction,
   state,
 }: OpenThreadInSplitArgs): void {
   const route = getThreadRoutePath({ projectId, threadId });
@@ -64,7 +66,13 @@ export function openThreadInSplit({
   const next =
     decision.zone === "center"
       ? replacePaneContent(layout, layout.focusedPaneId, content)
-      : splitPane(layout, layout.focusedPaneId, "right", content);
+      : splitPane(
+          layout,
+          layout.focusedPaneId,
+          "right",
+          content,
+          splitFraction,
+        );
   if (next !== layout) {
     store.set(splitLayoutAtom, next);
   }
