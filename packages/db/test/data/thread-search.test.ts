@@ -1415,8 +1415,7 @@ describe("thread search data", () => {
             WHERE thread_id = ${thread.id} AND source_kind = ${sourceKind}`,
         );
         expect(stored).toHaveLength(1);
-        expect(stored[0]?.text.length).toBe(text.length);
-        expect(stored[0]?.text.endsWith("titletailneedle")).toBe(true);
+        expect(stored[0]?.text).toBe(text);
       } finally {
         closeConnection(db);
       }
@@ -1445,12 +1444,18 @@ describe("thread search data", () => {
         write(db, { ...segment, text: `${prefix} firsttail`, updatedAt: 1 });
         write(db, { ...segment, text: `${prefix} secondtail`, updatedAt: 2 });
 
-        const stored = db.all<{ text: string; updatedAt: number }>(
-          sql`SELECT text, updated_at AS updatedAt FROM thread_search_segments
+        const stored = db.all<{
+          text: string;
+          createdAt: number;
+          updatedAt: number;
+        }>(
+          sql`SELECT text, created_at AS createdAt, updated_at AS updatedAt
+            FROM thread_search_segments
             WHERE thread_id = ${thread.id} AND source_kind = 'user_message'`,
         );
         expect(stored).toHaveLength(1);
         expect(stored[0]?.text).toBe(prefix);
+        expect(stored[0]?.createdAt).toBe(1);
         expect(stored[0]?.updatedAt).toBe(2);
         const results = searchThreadsWithPendingInteractionState(db, {
           query: "reupsertneedle",
