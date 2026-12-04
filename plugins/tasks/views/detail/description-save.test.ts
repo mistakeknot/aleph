@@ -105,4 +105,49 @@ describe("createDescriptionSaver", () => {
     expect(calls).toEqual([]);
     expect(saver.hasPending()).toBe(true);
   });
+
+  it("flushes a newer edit once without resubmitting the in-flight edit", async () => {
+    const calls: string[] = [];
+    let finish!: () => void;
+    const first = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const { saver } = setup(async (_id, markdown) => {
+      calls.push(markdown);
+      if (markdown === "one") await first;
+      return { ok: true };
+    });
+    saver.onChange("task-1", "one");
+    await vi.advanceTimersByTimeAsync(DELAY_MS);
+    saver.flush("task-1");
+    saver.flush("task-1");
+    expect(calls).toEqual(["one"]);
+    saver.onChange("task-1", "two");
+    saver.flush("task-1");
+    saver.flush("task-1");
+    finish();
+    await flushMicrotasks();
+    expect(calls).toEqual(["one", "two"]);
+  });
+
+  it("retries once if a requested flush overlaps a transport failure", async () => {
+    let reject!: (error: Error) => void;
+    const first = new Promise<void>((_, fail) => {
+      reject = fail;
+    });
+    const save = vi
+      .fn()
+      .mockImplementationOnce(() => first)
+      .mockResolvedValue({ ok: true });
+    const { saver } = setup(save);
+    saver.onChange("task-1", "draft");
+    await vi.advanceTimersByTimeAsync(DELAY_MS);
+    saver.flush("task-1");
+    saver.flush("task-1");
+    expect(save).toHaveBeenCalledTimes(1);
+    reject(new Error("network down"));
+    await flushMicrotasks();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(saver.hasPending()).toBe(false);
+  });
 });
