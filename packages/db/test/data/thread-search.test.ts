@@ -7,6 +7,7 @@ import {
   threadScope,
   turnScope,
   type PromptInput,
+  type ThreadSearchSourceKind,
 } from "@bb/domain";
 import { createConnection } from "../../src/connection.js";
 import { noopNotifier } from "../../src/notifier.js";
@@ -32,6 +33,14 @@ const LARGE_SEGMENT_CHARS = 8_000_000;
 const LARGE_SEGMENT_NORMALIZE_CALL_LIMIT = 50_000;
 const HIGHLIGHT_SCAN_MAX_CHARS = 262_144;
 const SEARCH_SEGMENT_READ_MAX_CHARS = HIGHLIGHT_SCAN_MAX_CHARS + 8192;
+
+interface CappedSegmentWrite {
+  threadId: string;
+  sourceKind: ThreadSearchSourceKind;
+  sourceKey: string;
+  text: string;
+  updatedAt: number;
+}
 
 interface SetupResult {
   db: ReturnType<typeof createConnection>;
@@ -1347,6 +1356,119 @@ describe("thread search data", () => {
       closeConnection(db);
     }
   });
+
+  const cappedSegmentWriters = [
+    {
+      name: "per-segment upsert",
+      write: (
+        db: ReturnType<typeof createConnection>,
+        segment: CappedSegmentWrite,
+      ) =>
+        upsertThreadSearchSegments(db, {
+          updatedAt: segment.updatedAt,
+          segments: [{ ...segment, sourceSeq: 1 }],
+        }),
+    },
+    {
+      name: "batch upsert",
+      write: (
+        db: ReturnType<typeof createConnection>,
+        segment: CappedSegmentWrite,
+      ) =>
+        upsertThreadSearchSegmentBatch(db, {
+          updatedAt: segment.updatedAt,
+          segments: [{ ...segment, sourceSeq: 1 }],
+        }),
+    },
+  ];
+
+  it.each(
+    cappedSegmentWriters.flatMap((writer) =>
+      (["title", "title_fallback"] as const).map((sourceKind) => ({
+        ...writer,
+        sourceKind,
+      })),
+    ),
+  )(
+    "keeps an oversized $sourceKind segment whole through the $name",
+    ({ write, sourceKind }) => {
+      const { db, project } = setup();
+      try {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: "Uncapped title thread",
+        });
+        const text = `titleheadneedle ${"t".repeat(
+          SEARCH_SEGMENT_READ_MAX_CHARS,
+        )} titletailneedle`;
+        write(db, {
+          threadId: thread.id,
+          sourceKind,
+          sourceKey: sourceKind,
+          text,
+          updatedAt: 1,
+        });
+
+        const stored = db.all<{ text: string }>(
+          sql`SELECT text FROM thread_search_segments
+            WHERE thread_id = ${thread.id} AND source_kind = ${sourceKind}`,
+        );
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.text).toBe(text);
+      } finally {
+        closeConnection(db);
+      }
+    },
+  );
+
+  it.each(cappedSegmentWriters)(
+    "updates a capped segment through the $name when its text changes only past the cap",
+    ({ write }) => {
+      const { db, project } = setup();
+      try {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: "Capped re-upsert thread",
+        });
+        const head = "reupsertneedle ";
+        const prefix = `${head}${"b".repeat(
+          SEARCH_SEGMENT_READ_MAX_CHARS - head.length,
+        )}`;
+        const segment = {
+          threadId: thread.id,
+          sourceKind: "user_message" as const,
+          sourceKey: "event:1",
+        };
+        write(db, { ...segment, text: `${prefix} firsttail`, updatedAt: 1 });
+        write(db, { ...segment, text: `${prefix} secondtail`, updatedAt: 2 });
+
+        const stored = db.all<{
+          text: string;
+          createdAt: number;
+          updatedAt: number;
+        }>(
+          sql`SELECT text, created_at AS createdAt, updated_at AS updatedAt
+            FROM thread_search_segments
+            WHERE thread_id = ${thread.id} AND source_kind = 'user_message'`,
+        );
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.text).toBe(prefix);
+        expect(stored[0]?.createdAt).toBe(1);
+        expect(stored[0]?.updatedAt).toBe(2);
+        const results = searchThreadsWithPendingInteractionState(db, {
+          query: "reupsertneedle",
+          limitPerGroup: 20,
+        });
+        expect(results.active.results.map((result) => result.thread.id)).toEqual(
+          [thread.id],
+        );
+      } finally {
+        closeConnection(db);
+      }
+    },
+  );
 
   it("reads a bounded prefix of very large segments from the database", () => {
     const { db, project } = setup();
