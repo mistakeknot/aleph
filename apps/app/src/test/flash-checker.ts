@@ -214,7 +214,7 @@ export function readShippedDorcasModes(): CheckerMode[] {
     join(dirname(fileURLToPath(import.meta.url)), "../components/ui/theme.css"),
     "utf8",
   );
-  const lightBase = block(dorcasThemeCss, /\n:root, \.light \{([^}]*)\}/);
+  const lightBase = block(dorcasThemeCss, /\n:root,\s*\.light \{([^}]*)\}/);
   const darkBase = block(dorcasThemeCss, /\n\.dark \{([^}]*)\}/);
   const html = block(dorcasThemeCss, /\nhtml \{([^}]*)\}/);
   const htmlDark = block(dorcasThemeCss, /\nhtml\.dark \{([^}]*)\}/);

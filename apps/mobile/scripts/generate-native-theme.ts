@@ -438,6 +438,13 @@ function readSources(): ThemeSources {
       paletteCss.set(id, "");
       continue;
     }
+    if (id === "thecla" || id === "dorcas") {
+      paletteCss.set(
+        id,
+        readFileSync(join(PALETTES_DIR, "portable", id, "theme.css"), "utf8"),
+      );
+      continue;
+    }
     const source = readFileSync(join(PALETTES_DIR, `${id}.ts`), "utf8");
     const css = source.match(/ThemeCss\s*=\s*`([\s\S]*?)`;/)?.[1];
     if (css === undefined) {
@@ -712,7 +719,7 @@ export function renderNativeThemeSource(model: NativeThemeModel): string {
     " *",
     " * Source: apps/app/src/components/ui/theme.css, then the mobile-only override",
     " * layer apps/mobile/src/theme/mobile-overrides.css, then the built-in palettes",
-    " * in apps/app/src/lib/themes/*.ts, replayed through the web cascade per",
+    " * in apps/app/src/lib/themes/, replayed through the web cascade per",
     " * palette and mode by apps/mobile/scripts/generate-native-theme.ts. The",
     " * mobile layer re-tunes the default palette to the iOS system look; palettes",
     " * cascade after it, so their anchors and literals still win.",

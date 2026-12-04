@@ -39,6 +39,7 @@ export default defineWorkspaceTestConfig({
     },
   },
   test: {
+    css: { include: [/\/lib\/themes\/.*\.css\?raw$/] },
     silent: "passed-only",
     sequence: { sequencer: AppTestSequencer },
     environment: "node",

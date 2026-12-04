@@ -477,8 +477,9 @@ Beyond upstream, Aleph carries:
   falling back through Iosevka, JetBrains Mono, and the platform generic
   monospace stack. The server downloads a pinned, sha256-verified,
   OFL-1.1-licensed release of Ioskeley Mono into the data dir on startup and
-  serves it same-origin; the font is never committed to the repo, and a
-  failed or offline download just leaves Thecla on its fallback fonts.
+  serves it same-origin. A failed or offline download leaves Thecla on its
+  fallback fonts. The [stock bb palettes](apps/app/src/lib/themes/portable/README.md)
+  embed the same licensed web font during setup.
 - **Dorcas theme, for OLED screens.** A built-in sibling of Thecla that
   limits burn-in: dimmer text and accents on true black, and borders and
   input outlines that drift slowly between rose and cyan on an 18-minute

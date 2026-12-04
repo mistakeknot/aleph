@@ -198,9 +198,11 @@ describe("dorcas theme", () => {
       "prefers-reduced-motion: reduce",
       "forced-colors: active",
     ]) {
-      const block =
-        dorcasThemeCss.split(`@media (${query}) {`)[1]?.split("\n}")[0] ?? "";
-      expect(block).toContain(
+      const blocks = dorcasThemeCss
+        .split(`@media (${query}) {`)
+        .slice(1)
+        .map((block) => block.split("\n}")[0]);
+      expect(blocks.join("\n")).toContain(
         'html[data-bb-music] [data-sidebar="sidebar"]::after { display: none; }',
       );
     }
