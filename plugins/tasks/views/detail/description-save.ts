@@ -26,9 +26,16 @@ export function createDescriptionSaver(
   };
 
   let cancelTimer: (() => void) | undefined;
-  let pending: { taskId: string; markdown: string } | undefined;
+  interface Draft {
+    taskId: string;
+    markdown: string;
+    saving: boolean;
+    flushRequested: boolean;
+  }
+  let pending: Draft | undefined;
 
-  const runSave = async (attempt: { taskId: string; markdown: string }) => {
+  const runSave = async (attempt: Draft) => {
+    attempt.saving = true;
     try {
       const result = await options.save(attempt.taskId, attempt.markdown);
       if (pending === attempt) pending = undefined;
@@ -37,28 +44,35 @@ export function createDescriptionSaver(
       }
     } catch (error) {
       options.onError(errorMessage(error));
+    } finally {
+      attempt.saving = false;
+      if (pending === attempt && attempt.flushRequested) flush(attempt.taskId);
     }
   };
 
+  function flush(taskId: string) {
+    if (pending === undefined || pending.taskId !== taskId) return;
+    cancelTimer?.();
+    cancelTimer = undefined;
+    if (pending.saving) {
+      pending.flushRequested = true;
+      return;
+    }
+    const attempt = pending;
+    pending = undefined;
+    void options.save(attempt.taskId, attempt.markdown).catch(() => undefined);
+  }
+
   return {
     onChange(taskId, markdown) {
-      pending = { taskId, markdown };
+      pending = { taskId, markdown, saving: false, flushRequested: false };
       cancelTimer?.();
       const attempt = pending;
       cancelTimer = schedule(() => {
         void runSave(pending ?? attempt);
       }, options.delayMs);
     },
-    flush(taskId) {
-      cancelTimer?.();
-      cancelTimer = undefined;
-      if (pending === undefined || pending.taskId !== taskId) return;
-      const attempt = pending;
-      pending = undefined;
-      void options
-        .save(attempt.taskId, attempt.markdown)
-        .catch(() => undefined);
-    },
+    flush,
     hasPending: () => pending !== undefined,
   };
 }
