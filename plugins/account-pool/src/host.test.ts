@@ -82,7 +82,9 @@ describe("Account Pooler host exec", () => {
           `Found version: "${version} (Claude Code)".`,
         );
         expect(result.stderr).toContain(
-          `Verified versions (${profile}): ${profile === "legacy" ? "2.1.323" : "2.1.325"} (Claude Code), 2.1.327 (Claude Code).`,
+          profile === "legacy"
+            ? "Verified versions (legacy): 2.1.323 (Claude Code), 2.1.327 (Claude Code)."
+            : "Verified versions (restricted): 2.1.325 (Claude Code), 2.1.327 (Claude Code), 2.1.337 (Claude Code).",
         );
         expect(result.stderr).toContain(
           "subprocess env scrubbing, socat, ripgrep and working Linux bubblewrap isolation",
