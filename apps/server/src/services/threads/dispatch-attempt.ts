@@ -245,6 +245,7 @@ export type DispatchAttemptSource =
   | {
       kind: "drain";
       claimed: ClaimedQueuedThreadMessageRow[];
+      automaticNoticeBatch?: true;
       respectManualStopPause: boolean;
       /**
        * Send-now. Bypasses every plugin wait AND the row's own `sendAt`; core
@@ -470,6 +471,8 @@ async function runDispatchAttempt(
   const sendNow = args.source.kind === "drain" && args.source.sendNow;
   const respectManualStopPause =
     args.source.kind === "drain" && args.source.respectManualStopPause;
+  const automaticNoticeBatch =
+    args.source.kind === "drain" && args.source.automaticNoticeBatch === true;
   const attempt = resolveDispatchAttemptKind(thread, payload.mode);
 
   const execution = await buildExecutionOptions(
@@ -567,6 +570,7 @@ async function runDispatchAttempt(
         payload: resolvedPayload,
         thread,
         trigger: args.trigger,
+        ...(automaticNoticeBatch ? { requireNewTurn: true } : {}),
         ...(systemNotice !== null ? { systemNotice } : {}),
         ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
         beforeAppendInTransaction: ({ tx }) => {
@@ -590,7 +594,9 @@ async function runDispatchAttempt(
       throw error;
     }
     if (claimed !== null) {
-      settleQueueRowDispatched({ row: claimed[0]! });
+      for (const row of automaticNoticeBatch ? claimed : claimed.slice(0, 1)) {
+        settleQueueRowDispatched({ row });
+      }
     }
     return { messageSequence };
   };
@@ -667,7 +673,8 @@ async function runDispatchAttempt(
 
     if (
       thread.status === "active" &&
-      (attempt === "start-turn" ||
+      (automaticNoticeBatch ||
+        attempt === "start-turn" ||
         (run.deliveryMode === "queue" &&
           !isActiveTurnMainRunIdle(deps, currentThread)))
     ) {

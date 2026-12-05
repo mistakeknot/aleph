@@ -2,7 +2,6 @@ import { deliverDetachedToolResult } from "../../src/services/plugins/detached-t
 import { queueParentSystemMessage } from "../../src/services/threads/parent-system-messages.js";
 import {
   getQueuedThreadMessage,
-  deleteQueuedThreadMessage,
   listQueuedThreadMessages,
   setQueuedThreadMessageGroupBoundary,
 } from "@bb/db";
@@ -666,6 +665,77 @@ describe("wake request attribution", () => {
 });
 
 describe("queued wake lifecycle", () => {
+  it("starts one new turn with adjacent queued notices in FIFO order", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedRunnableThread(harness, {
+        hostId: "host-wake-notice-batch",
+        status: "active",
+      });
+      const priorRequests = turnRequests(harness, thread.id);
+      const send = (text: string, cause?: "review" | "card_pick") =>
+        acceptThreadSendRequest(harness.deps, {
+          thread,
+          payload: {
+            input: textInput(text),
+            mode: "queue-if-active",
+            ...(cause === undefined ? {} : { wakeCause: cause, wakeRef: text }),
+          },
+        });
+      await send("[sonnerie] first");
+      await send("review", "review");
+      await send("card pick", "card_pick");
+      await send("[sonnerie] later");
+      expect(queuedRows(harness, thread.id)).toHaveLength(4);
+      expect(turnRequests(harness, thread.id)).toEqual(priorRequests);
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "turn-started",
+        threadId: thread.id,
+      });
+      expect(turnRequests(harness, thread.id)).toEqual(priorRequests);
+      expect(queuedRows(harness, thread.id)).toHaveLength(4);
+
+      expect(
+        moveThreadStatus(harness.deps, {
+          move: "run.succeeded",
+          threadId: thread.id,
+        }).applied,
+      ).toBe(true);
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+
+      expect(
+        turnRequests(harness, thread.id).slice(priorRequests.length),
+      ).toEqual([
+        expect.objectContaining({
+          target: { kind: "new-turn" },
+          inputGroups: [textInput("[sonnerie] first"), textInput("review")],
+          wakeSources: [
+            { wakeCause: "unknown", wakeRef: null },
+            { wakeCause: "review", wakeRef: "review" },
+          ],
+        }),
+      ]);
+      expect(queuedRows(harness, thread.id).map((row) => row.wakeRef)).toEqual([
+        "card pick",
+        null,
+      ]);
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id),
+      ).toEqual([
+        expect.objectContaining({
+          target: { mode: "start" },
+          input: expect.arrayContaining([
+            expect.objectContaining({
+              text: expect.stringContaining("[sonnerie] first"),
+            }),
+          ]),
+        }),
+      ]);
+    });
+  });
+
   it("retains each mixed input source when a group dispatches", async () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedRunnableThread(harness, {
@@ -727,7 +797,12 @@ describe("queued wake lifecycle", () => {
         },
       });
       const row = listQueuedThreadMessages(harness.db, thread.id)[0]!;
-      deleteQueuedThreadMessage(harness.db, harness.hub, row.id);
+      const deleted = await harness.app.request(
+        `/api/v1/threads/${thread.id}/queued-messages/${row.id}`,
+        { method: "DELETE" },
+      );
+      expect(deleted.status).toBe(200);
+      expect(getQueuedThreadMessage(harness.db, row.id)).toBeNull();
       await runQueuedMessageDispatch(harness.deps, {
         kind: "time-reached",
         now: sendAt + 1,
