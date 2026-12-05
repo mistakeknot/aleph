@@ -5,18 +5,25 @@ description: Use when the user explicitly asks for BB orchestration or BB child-
 
 # BB worker orchestration
 
-Keep the user's authorization for delegation, repository changes, review, and publication separate. Generic delegation does not authorize BB child sessions. Preserve the applicable permission mode and all review gates.
+Keep the user's authorization for delegation, repository changes, review, and publication separate. Generic delegation does not authorize BB child sessions.
 
-Give each worker a brief with its scope, owned paths, and required checks. Start it from the lead BB thread.
+Confirm the worker's provider and permission mode before spawning. Inspect the lead's provider and execution defaults with `bb thread show "$BB_THREAD_ID" --json` and check them against the access authorized for the worker. Use the lead's provider unless the user has authorized a different one. If the authorized mode is unknown or unsupported by the worker's provider, stop and report the blocker. Send the mode explicitly so a provider fallback cannot grant broader access.
+
+Start from the lead BB thread with both `BB_PROJECT_ID` and `BB_THREAD_ID` set. Set `worker_provider`, `worker_permission_mode`, and `worker_brief` to the verified provider ID, authorized mode, and brief path. Put the parent thread ID, scope, owned paths, and required checks in the brief.
 
 ```bash
 bb thread spawn --project "$BB_PROJECT_ID" --parent-self \
   --new-environment worktree --parent-notifications auto \
-  --prompt-file <worker-brief> --json
+  --provider "$worker_provider" --permission-mode "$worker_permission_mode" \
+  --prompt-file "$worker_brief" --json
 ```
 
-Confirm the parent, worktree path, and branch returned by `bb thread show <id> --json`. A provider-native subagent does not create a BB-managed child environment or report completion through BB parent notifications.
+Confirm the parent, provider, permission mode, worktree path, and branch with `bb thread show <id> --json`. If they differ from the brief, stop the child if authorized and report the mismatch before proceeding. A provider-native subagent does not create a BB-managed child environment or report completion through BB parent notifications.
 
-Wait inside the lead turn with `bb thread wait <id> --terminal`. After a timeout, check the child's state and continue waiting while it is running. If the installed CLI lacks `--terminal`, use `bb thread wait <id> --status idle` and inspect the state before treating the worker as finished. On a command or worker error, inspect `bb thread show <id> --json` and `bb thread log <id>`, then report the failure. If parent notifications are stuck or off, have the worker return its result with `bb thread tell`.
+Wait inside the lead turn with `bb thread wait <id> --status idle --timeout 60s`. After each timeout, inspect the child's state and continue while it is making progress within the task's scope. If a question, approval, or other blocker needs action, surface it before waiting again. On an error, inspect `bb thread show <id> --json` and `bb thread log <id>` and report the failure. An idle child is ready for inspection. Read its final report and check it against the brief before treating the task as complete.
+
+Record which child results have been handled. A later notification for an already-handled outcome needs no further integration or report. With notification policy `stuck` or `off`, use an authorized `bb thread tell` to the parent ID in the brief if a result will not be delivered automatically.
 
 Inspect each successful worker's changes. Integrate only when the user has authorized repository changes and the result meets the brief. Run the relevant checks after integration and report the results. Keep merge, push, and publication decisions behind their existing gates.
+
+When cancelling the work, stop any running children if authorized and preserve their unintegrated branches and worktrees for review. Disabling this guidance removes its skill from discovery. Already-started children keep running until stopped or finished.
