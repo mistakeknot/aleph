@@ -28,16 +28,18 @@ import {
 import { cn } from "@/lib/utils";
 import {
   describeUsageBurn,
-  describeUnavailableUsageBurn,
   formatUsageBurnRate,
   formatUsageDuration,
   formatUsageReset,
   formatUsdCents,
-  sortAccountsByExhaustion,
   usageBarColorClass,
+} from "./usage-format.js";
+import {
+  describeUnavailableUsageBurn,
+  sortAccountsByExhaustion,
   usageBurnRate,
   usageProjectedPercent,
-} from "./usage-format.js";
+} from "./usage-forecast.js";
 import {
   Tooltip,
   TooltipContent,
