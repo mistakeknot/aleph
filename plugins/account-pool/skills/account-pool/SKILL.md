@@ -41,8 +41,8 @@ still point at the daemon user's real home and Claude configuration directory;
 other credentials stored in files there are outside this guarantee. This is
 the same home/configuration boundary used by dispatch.sh today.
 
-Tool-capable launches require Linux, a verified Claude Code 2.1.323 or 2.1.327 release,
-working socat and ripgrep executables, and a successful bubblewrap user/PID/network
+Legacy tool-capable launches require Linux, a verified Claude Code 2.1.323 or
+2.1.327 release, working socat and ripgrep executables, and a successful bubblewrap user/PID/network
 namespace probe with nested user namespaces disabled. Unknown versions fail
 closed until verified. The check runs before passing a pool token to Claude;
 probe failures return a fixed error without subprocess output. This version's
@@ -121,10 +121,10 @@ and positional prompts, and require prompt-file as the only input source. Stage
 everything the seat reads beneath cwd. Input-format overrides, partial-message and
 session-ID flags remain refused; budgeted usage-wrapper execution is separate.
 
-The restricted profile qualifies exactly Claude Code 2.1.325 or 2.1.327 on Linux with the
-required capabilities and isolation dependencies. Legacy tool-capable seats
-qualify exactly 2.1.323 or 2.1.327. See the reference's re-verification procedure
-before adding a release. From 2.1.327, scrubbing forces the default permission
+The restricted profile qualifies exactly Claude Code 2.1.325, 2.1.327, or
+2.1.337 on Linux with the required capabilities and isolation dependencies.
+Legacy tool-capable seats qualify exactly 2.1.323 or 2.1.327. See the reference's
+re-verification procedure before adding a release. From 2.1.327, scrubbing forces the default permission
 mode; legacy pooled callers must declare `--allowedTools` explicitly for tools
 that need permission. Restricted model-visible tools are confined
 to their working directories and cannot read process/device files; the host
