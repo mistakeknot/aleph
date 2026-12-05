@@ -30,6 +30,7 @@ const usageWindowSchema = z.object({
     .describe("ISO timestamp, or null when no reset is known."),
   observedAt: z.number().int().nonnegative().optional(),
   limitReached: z.boolean().optional(),
+  burnRatePercentPerHour: z.number().nonnegative().nullable().optional(),
   model: z
     .string()
     .nullable()

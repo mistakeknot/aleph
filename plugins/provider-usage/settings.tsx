@@ -1,3 +1,4 @@
+import { describeMeasuredUsageBurn } from "./usage-format.js";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   useRpc,
@@ -130,6 +131,11 @@ function UsageWindowRow({ window }: { window: UsageWindow }) {
         />
       </div>
       {reset ? <p className="text-xs text-muted-foreground">{reset}</p> : null}
+      {window.burnRatePercentPerHour === undefined ? null : (
+        <p className="text-xs text-muted-foreground">
+          {describeMeasuredUsageBurn(window.burnRatePercentPerHour)}
+        </p>
+      )}
     </div>
   );
 }

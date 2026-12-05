@@ -118,6 +118,7 @@ it("preserves cached rows on source-list failure and marks all requested fetch f
                   label: "Weekly",
                   kind: "weekly",
                   usedPercent: 90,
+                  burnRatePercentPerHour: 15,
                   resetsAt: null,
                   model: null,
                   cost: null,
@@ -154,7 +155,10 @@ it("preserves cached rows on source-list failure and marks all requested fetch f
     const windows = initial.machines[0]?.providers[0]?.usage;
     expect(windows).toMatchObject({
       status: "ok",
-      windows: [{ observedAt: 67, limitReached: true }, { usedPercent: 15 }],
+      windows: [
+        { observedAt: 67, limitReached: true, burnRatePercentPerHour: 15 },
+        { usedPercent: 15 },
+      ],
     });
     expect(windows?.status === "ok" && windows.windows[1]).not.toHaveProperty(
       "observedAt",

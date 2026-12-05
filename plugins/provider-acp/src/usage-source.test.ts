@@ -13,12 +13,17 @@ import {
 
 it("publishes only its own maintenance providers without a display and only measures the requested resource", async () => {
   const collect = vi.fn(async () => ({
-    "acp-custom": {
+    "acp-antigravity": {
       status: "ok" as const,
       accountEmail: "same@example.com",
-      planLabel: "Custom subscription",
+      planLabel: "Antigravity subscription",
       windows: [
-        { label: "Tokens this month", usedPercent: 42, resetsAt: null },
+        {
+          label: "Model quota",
+          usedPercent: 42,
+          resetsAt: null,
+          burnRatePercentPerHour: 15,
+        },
       ],
     },
   }));
@@ -50,7 +55,7 @@ it("publishes only its own maintenance providers without a display and only meas
                   pluginId: "unrelated",
                 },
                 {
-                  id: "acp-custom",
+                  id: "acp-antigravity",
                   displayName: "Custom",
                   pluginId: "provider-acp",
                 },
@@ -83,36 +88,38 @@ it("publishes only its own maintenance providers without a display and only meas
       "Usage resource no longer exists.",
     );
     await expect(read("online", "foreign")).rejects.toThrow("no longer exists");
-    expect(await read("online", "acp-custom")).toMatchObject({
+    expect(await read("online", "acp-antigravity")).toMatchObject({
       accountKey: null,
       usage: {
         status: "ok",
         plan: null,
-        planLabel: "Custom subscription",
-        windows: [{ kind: "custom", label: "Tokens this month" }],
+        planLabel: "Antigravity subscription",
+        windows: [
+          { kind: "custom", label: "Model quota", burnRatePercentPerHour: 15 },
+        ],
       },
     });
     expect(collect).toHaveBeenCalledWith({
       hostId: "online",
-      providerId: "acp-custom",
+      providerId: "acp-antigravity",
       refresh: false,
     });
-    await read("online", "acp-custom");
+    await read("online", "acp-antigravity");
     expect(collect).toHaveBeenCalledTimes(1);
-    await read("online", "acp-custom", true);
+    await read("online", "acp-antigravity", true);
     expect(collect).toHaveBeenCalledTimes(2);
     expect(collect).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({ refresh: true }),
     );
-    expect(await read("offline", "acp-custom")).toMatchObject({
+    expect(await read("offline", "acp-antigravity")).toMatchObject({
       observedAt: null,
       usage: { status: "error" },
     });
     expect(collect).toHaveBeenCalledTimes(2);
     removed = true;
     expect((await list()).resources).toEqual([]);
-    await expect(read("online", "acp-custom")).rejects.toThrow(
+    await expect(read("online", "acp-antigravity")).rejects.toThrow(
       "no longer exists",
     );
   } finally {

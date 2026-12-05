@@ -848,7 +848,15 @@ selection), `reasoningCli` (launch-time reasoning flags), `nativeReasoning`
 `{"path": ..., "recursive": true, "ancestors": true}`), `permissionCli`
 (permission-mode launch flags), `supportsManualCompaction` (bb hides
 `/compact` otherwise), `providerUsage`, and `dialect` (`cursor`, `opencode`,
-`omp`, or `grok`).
+`omp`, `grok`, or `antigravity`).
+
+An Antigravity entry that launches `agy` directly advertises subscription
+usage automatically. For a wrapper or registry command, set
+`"dialect": "antigravity"` on the existing custom agent. The usage check runs
+the signed-in machine's `agy` with its native `/usage` command. BB uses the
+configured absolute path for a direct `agy` launch, or PATH for a wrapper.
+The check requires version 1.5.20 and does not pass HTTP proxy settings.
+Set `"providerUsage": false` to hide usage for that entry.
 
 Changes apply immediately, with no restart. A custom agent's command is local
 code execution and only works with a co-located daemon. The `customAcpAgents`
