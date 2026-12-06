@@ -78,5 +78,5 @@ it("lets findBy wait for an import that starts a microtask after render and outl
     </Suspense>,
   );
 
-  expect(await screen.findByText("Slow")).toBeTruthy();
+  expect(await screen.findByText("Slow", {}, { timeout: 1_000 })).toBeTruthy();
 });
