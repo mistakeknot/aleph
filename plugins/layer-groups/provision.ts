@@ -131,7 +131,6 @@ export async function applyProvision(args: {
           disabledReason: null,
           updatedAt: now,
         });
-        if (signal?.aborted) break;
       } catch (cause) {
         report.errors.push(
           cause instanceof Error ? cause.message : String(cause),
@@ -163,16 +162,24 @@ export type AdoptResult =
   | { kind: "not-found"; layer: string }
   | { kind: "already-owned"; layer: string };
 
-async function verifyAdoption(
+async function settleAdoption(
   row: LayerSectionRow,
   port: SectionsPort,
+  store: LayerGroupsStore,
+  now: number,
 ): Promise<"not-empty" | "renamed" | "gone" | null> {
   const section = (await port.list()).find(
     (section) => section.id === row.sectionId,
   );
-  if (!section) return "gone";
-  if (section.name !== row.createdName) return "renamed";
-  return (await port.hasThreads(row.sectionId)) ? "not-empty" : null;
+  let reason: "not-empty" | "renamed" | "gone" | null = null;
+  if (!section) reason = "gone";
+  else if (section.name !== row.createdName) reason = "renamed";
+  else if (await port.hasThreads(row.sectionId)) reason = "not-empty";
+  store.transaction(() => {
+    if (reason) store.removeLayerSection(row.layer);
+    else store.setLayerState(row.layer, "active", null, now);
+  });
+  return reason;
 }
 
 export async function adoptSection(args: {
@@ -209,11 +216,7 @@ export async function adoptSection(args: {
     return true;
   });
   if (!committed) return { kind: "already-owned", layer: layer.key };
-  const reason = await verifyAdoption(row, port);
-  store.transaction(() => {
-    if (reason) store.removeLayerSection(layer.key);
-    else store.setLayerState(layer.key, "active", null, now);
-  });
+  const reason = await settleAdoption(row, port, store, now);
   return reason
     ? { kind: "conflict", layer: layer.key, sectionId: section.id, reason }
     : { kind: "adopted", layer: layer.key, sectionId: section.id };
@@ -233,11 +236,7 @@ export async function recoverAdoptions(args: {
   const results: Awaited<ReturnType<typeof recoverAdoptions>> = [];
   for (const row of args.store.layerSections()) {
     if (row.state !== "adopting") continue;
-    const reason = await verifyAdoption(row, args.port);
-    args.store.transaction(() => {
-      if (reason) args.store.removeLayerSection(row.layer);
-      else args.store.setLayerState(row.layer, "active", null, args.now);
-    });
+    const reason = await settleAdoption(row, args.port, args.store, args.now);
     results.push(
       reason
         ? { layer: row.layer, outcome: "removed", reason }

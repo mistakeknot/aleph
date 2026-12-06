@@ -4,30 +4,34 @@ import { execFile } from "node:child_process";
 import { z } from "zod";
 import { layerAccent } from "./accent";
 
-export interface Layer {
-  key: string;
-  letter: string;
-  name: string;
-  rank: number | null;
-  order: number;
-  accent: string;
-}
+const layerFields = {
+  letter: z.string(),
+  name: z.string(),
+  rank: z.number().nullable(),
+};
+const hullSchema = z.object({
+  slug: z.string().nullable(),
+  project: z.string().nullable(),
+  layer: z.string(),
+});
+const layerSchema = z.object({
+  key: z.string(),
+  ...layerFields,
+  order: z.number(),
+  accent: z.string(),
+});
+export const snapshotSchema = z.object({
+  catalogVersion: z.literal("4"),
+  sha256: z.string(),
+  commit: z.string().nullable(),
+  dirty: z.boolean().nullable(),
+  readAt: z.number(),
+  layers: z.array(layerSchema),
+  hulls: z.array(hullSchema),
+});
 
-export interface Hull {
-  slug: string | null;
-  project: string | null;
-  layer: string;
-}
-
-export interface LayerSnapshot {
-  catalogVersion: "4";
-  sha256: string;
-  commit: string | null;
-  dirty: boolean | null;
-  readAt: number;
-  layers: Layer[];
-  hulls: Hull[];
-}
+export type Layer = z.infer<typeof layerSchema>;
+export type LayerSnapshot = z.infer<typeof snapshotSchema>;
 
 export type RegistryReadResult =
   | { kind: "fresh"; snapshot: LayerSnapshot }
@@ -43,27 +47,16 @@ export interface GitInfo {
 const EXPECTED_LETTERS = [..."ABCDEFGHIJKX"];
 const registrySchema = z.object({
   catalogVersion: z.literal("4"),
-  layers: z
-    .array(
-      z.object({
-        letter: z.string(),
-        name: z.string(),
-        rank: z.number().nullable(),
-      }),
-    )
-    .refine((layers) => {
-      const letters = new Set(layers.map((layer) => layer.letter));
-      return (
-        layers.length === EXPECTED_LETTERS.length &&
-        letters.size === EXPECTED_LETTERS.length &&
-        EXPECTED_LETTERS.every((letter) => letters.has(letter))
-      );
-    }, "Expected exactly the layers A..K and X"),
+  layers: z.array(z.object(layerFields)).refine((layers) => {
+    const letters = new Set(layers.map((layer) => layer.letter));
+    return (
+      layers.length === EXPECTED_LETTERS.length &&
+      EXPECTED_LETTERS.every((letter) => letters.has(letter))
+    );
+  }, "Expected exactly the layers A..K and X"),
   entries: z.array(
-    z
-      .object({
-        slug: z.string().nullable(),
-        project: z.string().nullable(),
+    hullSchema
+      .extend({
         layer: z
           .string()
           .refine(

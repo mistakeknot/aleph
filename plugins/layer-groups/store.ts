@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import type { LayerSnapshot } from "./registry";
+import { snapshotSchema, type LayerSnapshot } from "./registry";
 import type { ProvisionReport } from "./provision";
 
 export const RUN_HISTORY_LIMIT = 200;
@@ -44,15 +44,6 @@ export const MIGRATIONS: string[] = [
   );`,
 ];
 
-export interface LayerSectionRow {
-  layer: string;
-  sectionId: string;
-  state: "adopting" | "active" | "disabled";
-  createdName: string;
-  disabledReason: string | null;
-  updatedAt: number;
-}
-
 export interface LayerGroupsStore {
   layerSections(): LayerSectionRow[];
   transaction<T>(fn: () => T): T;
@@ -92,30 +83,7 @@ const layerSectionSchema = z.object({
   updatedAt: z.number(),
 });
 
-const snapshotSchema: z.ZodType<LayerSnapshot> = z.object({
-  catalogVersion: z.literal("4"),
-  sha256: z.string(),
-  commit: z.string().nullable(),
-  dirty: z.boolean().nullable(),
-  readAt: z.number(),
-  layers: z.array(
-    z.object({
-      key: z.string(),
-      letter: z.string(),
-      name: z.string(),
-      rank: z.number().nullable(),
-      order: z.number(),
-      accent: z.string(),
-    }),
-  ),
-  hulls: z.array(
-    z.object({
-      slug: z.string().nullable(),
-      project: z.string().nullable(),
-      layer: z.string(),
-    }),
-  ),
-});
+export type LayerSectionRow = z.infer<typeof layerSectionSchema>;
 
 const layerColumns = `layer, section_id AS sectionId, state, created_name AS createdName,
   disabled_reason AS disabledReason, updated_at AS updatedAt`;
