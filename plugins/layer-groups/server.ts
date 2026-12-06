@@ -159,10 +159,13 @@ export default async function plugin(bb: BbPluginApi) {
   function run() {
     if (signal.aborted) return Promise.resolve(undefined);
     if (inFlight) return inFlight;
-    inFlight = enqueue(provision).finally(() => {
+    const operation = enqueue(provision);
+    inFlight = operation;
+    const clearInFlight = () => {
       inFlight = null;
-    });
-    return inFlight;
+    };
+    void operation.then(clearInFlight, clearInFlight);
+    return operation;
   }
   const json = (value: unknown, exitCode = 0) => ({
     exitCode,
