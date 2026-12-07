@@ -251,6 +251,7 @@ export function useSidebarThreadActions(): PluginSidebarThreadActions {
             projectId,
             threadId,
             isCompact,
+            splitFraction: options.splitFraction,
           });
           return;
         }

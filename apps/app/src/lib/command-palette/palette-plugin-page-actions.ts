@@ -3,7 +3,7 @@ import { getPluginPanelRoutePath } from "@/lib/route-paths";
 import type { PaletteAction } from "./palette-action";
 
 interface BuildPluginPagePaletteActionsArgs {
-  navigate: (path: string) => void;
+  activatePanel: (rootPath: string) => void;
   panels: readonly PluginNavPanelSlot[];
 }
 
@@ -19,7 +19,7 @@ export function buildPluginPagePaletteActions(
       title: panel.title,
       shortcut: null,
       run: () =>
-        args.navigate(
+        args.activatePanel(
           getPluginPanelRoutePath({
             pluginId: panel.pluginId,
             path: panel.path,

@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { describeUsageBurn, formatUsageBurnRate } from "./usage-format.js";
 import {
-  describeUsageBurn,
   sortAccountsByExhaustion,
-  formatUsageBurnRate,
   usageBurnRate,
   usageProjectedPercent,
-} from "./usage-format.js";
+} from "./usage-forecast.js";
 
 const HOUR = 60 * 60_000;
 const NOW = Date.UTC(2026, 8, 27, 12);

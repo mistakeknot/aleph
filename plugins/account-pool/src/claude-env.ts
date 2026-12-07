@@ -2,7 +2,11 @@ import { execFile } from "node:child_process";
 
 export const VERIFIED_CLAUDE_VERSIONS = {
   legacy: ["2.1.323 (Claude Code)", "2.1.327 (Claude Code)"],
-  restricted: ["2.1.325 (Claude Code)", "2.1.327 (Claude Code)"],
+  restricted: [
+    "2.1.325 (Claude Code)",
+    "2.1.327 (Claude Code)",
+    "2.1.337 (Claude Code)",
+  ],
 } as const;
 
 const RUNTIME_NAMES = new Set([

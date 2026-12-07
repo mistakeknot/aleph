@@ -31,6 +31,7 @@ import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import { appQueryClient } from "@/lib/app-query-client";
 import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+import { useActivatePluginPanel } from "@/lib/plugin-panel-activation";
 import {
   getPluginDetailRoutePath,
   getPluginPanelRoutePath,
@@ -194,6 +195,7 @@ export function SidebarNavigationModelProvider({
   );
   const location = useLocation();
   const navigate = useNavigate();
+  const activatePluginPanel = useActivatePluginPanel();
   const commandRunner = useAppCommandRunner();
   const splitActions = usePaneContentSplitActions();
   const setPluginEnabled = useSetPluginEnabled();
@@ -260,6 +262,7 @@ export function SidebarNavigationModelProvider({
   }, [currentRoutePath, isHomeActive]);
 
   const latest = useRef({
+    activatePluginPanel,
     arrangement,
     commandRunner,
     host,
@@ -272,6 +275,7 @@ export function SidebarNavigationModelProvider({
   });
   useLayoutEffect(() => {
     latest.current = {
+      activatePluginPanel,
       arrangement,
       commandRunner,
       host,
@@ -365,7 +369,7 @@ export function SidebarNavigationModelProvider({
               return;
             }
             current.host.onNavigate?.();
-            void current.navigate(routePath);
+            current.activatePluginPanel(routePath);
           }
         }
       },
