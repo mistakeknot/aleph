@@ -620,14 +620,14 @@ class DecideTests(ToolCase):
         self.assertIn('host ceiling 6 reached', self.decide('claude')['reason'])
 
     OVERRIDE = [('priority_host_ceiling = 22\n',
-                 'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"productrecs |" = 8\n')]
+                 'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"sample |" = 10\n')]
 
     def test_codex_boost_cap_override_applies_to_one_coordinator_only(self):
         self.boost(self.OVERRIDE)
-        self.codex_top(self.fleet(title='productrecs | coordinator', own=7, others=2))
+        self.codex_top(self.fleet(title='sample | coordinator', own=9, others=2))
         d = self.decide('codex')
-        self.assertEqual((d['allowed'], d['spawn']), (8, True))
-        self.codex_top(self.fleet(title='productrecs | coordinator', own=8))
+        self.assertEqual((d['allowed'], d['spawn']), (10, True))
+        self.codex_top(self.fleet(title='sample | coordinator', own=10))
         self.assertFalse(self.decide('codex')['spawn'])
         self.codex_top(self.fleet(title='Plain coordinator', own=4))
         d = self.decide('codex')
@@ -635,17 +635,17 @@ class DecideTests(ToolCase):
 
     def test_codex_boost_cap_override_keeps_the_other_limits(self):
         self.boost(self.OVERRIDE)
-        self.codex_top(self.fleet(title='productrecs | coordinator', own=3, others=13))
+        self.codex_top(self.fleet(title='sample | coordinator', own=3, others=13))
         d = self.decide('codex')
         self.assertFalse(d['spawn'])
         self.assertIn('host ceiling 16 reached', d['reason'])
-        self.codex_top(self.fleet(title='productrecs | coordinator', own=2))
+        self.codex_top(self.fleet(title='sample | coordinator', own=2))
         self.set_pressure('50.01')
         self.assertIn('cpu pressure', self.decide('codex')['reason'])
         self.set_pressure('1.00')
-        self.top_pool(self.fleet(title='productrecs | coordinator', own=2))
+        self.top_pool(self.fleet(title='sample | coordinator', own=2))
         self.assertEqual((self.decide('claude')['allowed'], self.decide('claude')['spawn']), (2, False))
-        self.pool([account(provider='codex', five=0.6)], threads=self.fleet(title='productrecs | coordinator', own=2))
+        self.pool([account(provider='codex', five=0.6)], threads=self.fleet(title='sample | coordinator', own=2))
         d = self.decide('codex')
         self.assertEqual((d['allowed'], d['spawn']), (2, False))
 
@@ -653,27 +653,27 @@ class DecideTests(ToolCase):
         for bad in ('3', '17'):
             with self.assertRaises(ValueError):
                 self.boost([('priority_host_ceiling = 22\n',
-                             'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"productrecs |" = %s\n' % bad)])
+                             'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"sample |" = %s\n' % bad)])
 
     def test_codex_boost_cap_override_empty_prefix_is_refused(self):
         with self.assertRaises(ValueError):
             self.boost([('priority_host_ceiling = 22\n',
-                         'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"" = 8\n')])
+                         'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"" = 10\n')])
 
     def test_codex_boost_cap_override_root_key_is_not_a_path(self):
         self.boost([('priority_host_ceiling = 22\n',
-                     'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"root" = 8\n')])
-        self.codex_top(self.fleet(title='root coordinator', own=7))
-        self.assertEqual(self.decide('codex')['allowed'], 8)
+                     'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"root" = 10\n')])
+        self.codex_top(self.fleet(title='root coordinator', own=9))
+        self.assertEqual(self.decide('codex')['allowed'], 10)
 
     def test_codex_boost_cap_override_most_specific_prefix_wins(self):
-        for body in ('"productrecs |" = 5\n"productrecs | coordinator" = 8\n',
-                     '"productrecs | coordinator" = 8\n"productrecs |" = 5\n'):
+        for body in ('"sample |" = 5\n"sample | coordinator" = 10\n',
+                     '"sample | coordinator" = 10\n"sample |" = 5\n'):
             self.boost([('priority_host_ceiling = 22\n',
                          'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n' + body)])
-            self.codex_top(self.fleet(title='productrecs | coordinator', own=7))
-            self.assertEqual(self.decide('codex')['allowed'], 8)
-            self.codex_top(self.fleet(title='productrecs | other', own=4))
+            self.codex_top(self.fleet(title='sample | coordinator', own=9))
+            self.assertEqual(self.decide('codex')['allowed'], 10)
+            self.codex_top(self.fleet(title='sample | other', own=4))
             self.assertEqual(self.decide('codex')['allowed'], 5)
 
     def test_codex_boost_needs_the_top_rung(self):

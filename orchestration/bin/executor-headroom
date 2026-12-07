@@ -138,7 +138,7 @@ POOLED_PROVIDERS = ("claude",)
 RESERVED_ACCOUNTS = ("e5e79d40",)
 RESERVED_DAYS = (0, 1, 2)
 THURSDAY_KEEP = 1.0 / 3.0
-KEEP_SUSPENDED_UNTIL_MS = 1796328000000
+KEEP_SUSPENDED_UNTIL_MS = 0
 PACIFIC = zoneinfo.ZoneInfo("America/Los_Angeles")
 _PACE_RAW = os.environ.get("EXECUTOR_HEADROOM_PACE_AWARE", "codex,claude")
 PACE_AWARE_PROVIDERS = tuple(x.strip() for x in _PACE_RAW.split(",") if x.strip() and x.strip() != "none")
