@@ -100,6 +100,7 @@ class ToolCase(unittest.TestCase):
         self.set_pressure(1.0)
         env = {'BB': str(fake), 'FAKE_BB_DIR': str(self.bbdir), 'HOME': str(self.root),
                'EXECUTOR_HEADROOM_STATE': str(self.root / 'hstate'),
+               'QUOTA_GOVERNOR_STATE': str(self.root / 'governor-absent.json'),
                'EXECUTOR_HEADROOM_PRESSURE': str(self.pressure),
                'EXECUTOR_WATCHDOG_DIR': str(self.root / 'wstate'),
                'EXECUTOR_HEADROOM_WEEKLY_RULES': 'off',

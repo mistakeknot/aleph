@@ -538,7 +538,7 @@ def is_progress(cmd):
 
 
 def bead_norm(token):
-    """`shadow-work-ebve.8.2` and `ebve.8.2` both become `ebve.8.2`."""
+    """`proj-ab12.8.2` and `ab12.8.2` both become `ab12.8.2`."""
     return token.split("-")[-1]
 
 
