@@ -232,14 +232,16 @@ const STATUS_CACHE_KEY = "account-pool:status";
 
 function AntigravityQuotaSection({
   quota,
+  receivedAt,
   refresh,
 }: {
   quota: NonNullable<PoolStatus["antigravity"]>;
+  receivedAt: number;
   refresh: () => void;
 }) {
-  const [now, setNow] = useState(Date.now);
+  const [now, setNow] = useState(() => performance.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    const timer = window.setInterval(() => setNow(performance.now()), 1_000);
     return () => window.clearInterval(timer);
   }, []);
   return (
@@ -266,13 +268,16 @@ function AntigravityQuotaSection({
         <ul className="divide-y divide-border">
           {quota.buckets.map((bucket) => {
             const age =
-              bucket.observedAt === null
-                ? bucket.sampleAgeMs
-                : Math.max(bucket.sampleAgeMs ?? 0, now - bucket.observedAt);
+              bucket.sampleAgeMs === null
+                ? null
+                : bucket.sampleAgeMs + Math.max(0, now - receivedAt);
             const stale =
               bucket.stale ||
               (age !== null && age > ANTIGRAVITY_STALE_AFTER_MS) ||
-              (bucket.resetsAt !== null && Date.parse(bucket.resetsAt) <= now);
+              (age !== null &&
+                bucket.observedAt !== null &&
+                bucket.resetsAt !== null &&
+                Date.parse(bucket.resetsAt) <= bucket.observedAt + age);
             const rate = stale ? null : bucket.burnRatePercentPerHour;
             return (
               <li key={bucket.id} className="space-y-1 py-2 text-xs">
@@ -1072,6 +1077,22 @@ function AccountPoolSettings() {
     setConfig(next);
     setDrafts(configDrafts(next));
   }, []);
+  const [googleQuota, setGoogleQuota] = useState<{
+    reading: NonNullable<PoolStatus["antigravity"]>;
+    receivedAt: number;
+  } | null>(null);
+  const refreshGoogleQuota = useCallback(async () => {
+    try {
+      const reading = await rpc.call("antigravity.get", null);
+      if (mounted.current) {
+        setGoogleQuota(
+          reading === null ? null : { reading, receivedAt: performance.now() },
+        );
+      }
+    } catch {
+      if (mounted.current) setGoogleQuota(null);
+    }
+  }, [rpc]);
   const refresh = useCallback(async () => {
     try {
       const next = await rpc.call("status.get", null);
@@ -1095,10 +1116,11 @@ function AccountPoolSettings() {
     mounted.current = true;
     void refresh();
     void refreshConfig();
+    void refreshGoogleQuota();
     return () => {
       mounted.current = false;
     };
-  }, [refresh, refreshConfig]);
+  }, [refresh, refreshConfig, refreshGoogleQuota]);
   useRealtime(ACCOUNT_POOL_ACCOUNTS_CHANGED, () => {
     void refresh();
   });
@@ -1345,10 +1367,11 @@ function AccountPoolSettings() {
   const proxying = parent !== null && parent.mode === "proxy";
   return (
     <div className="w-full space-y-6">
-      {statusIsCached || status?.antigravity === undefined ? null : (
+      {googleQuota === null ? null : (
         <AntigravityQuotaSection
-          quota={status.antigravity}
-          refresh={() => void refresh()}
+          quota={googleQuota.reading}
+          receivedAt={googleQuota.receivedAt}
+          refresh={() => void refreshGoogleQuota()}
         />
       )}
       {parent === null ? null : (

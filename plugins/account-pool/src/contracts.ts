@@ -288,7 +288,7 @@ const providerBurnSchema = z
 
 export const ANTIGRAVITY_STALE_AFTER_MS = 60_000;
 
-const antigravityQuotaSchema = z.strictObject({
+export const antigravityQuotaSchema = z.strictObject({
   profileLabel: z.string().min(1),
   buckets: z.array(
     z.strictObject({

@@ -12,6 +12,7 @@ import {
   bypassInputSchema,
   bypassQueryInputSchema,
   burnSchema,
+  antigravityQuotaSchema,
   codexLoginCancelSchema,
   codexLoginPollInputSchema,
   codexLoginPollSchema,
@@ -99,6 +100,10 @@ export const accountPoolRpcContract = defineRpcContract({
     input: codexLoginPollInputSchema,
     output: codexLoginCancelSchema,
   },
+  "antigravity.get": {
+    input: z.null(),
+    output: antigravityQuotaSchema.nullable(),
+  },
   "status.get": {
     input: z.null(),
     output: statusSchema,
@@ -170,13 +175,15 @@ export function createRpcHandlers(
     "codexLogin.cancel": (input) => ({
       cancelled: codexLogin.cancel(input),
     }),
-    "status.get": () => operations.statusWithUsage(),
+    "antigravity.get": async () =>
+      (await operations.antigravityQuota()) ?? null,
+    "status.get": () => operations.status(),
     "status.routedThreads": () => operations.routedThreadsWithoutLocalLogin(),
     "switches.list": ({ limit }) => operations.switchLog(limit),
     "token.rotate": ({ machine }) => operations.rotateToken(machine),
     "bypass.set": ({ threadId, bypassed }) =>
       operations.setBypass(threadId, bypassed),
     "bypass.get": ({ threadId }) => operations.getBypass(threadId),
-    "burn.get": () => operations.burnWithUsage(),
+    "burn.get": () => operations.burn(),
   };
 }

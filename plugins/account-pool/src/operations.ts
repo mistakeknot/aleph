@@ -346,7 +346,7 @@ export class PoolOperations {
   async statusWithUsage(): Promise<PoolStatus> {
     const [status, antigravity] = await Promise.all([
       this.status(),
-      this.readAntigravity?.(),
+      this.antigravityQuota(),
     ]);
     return antigravity === undefined ? status : { ...status, antigravity };
   }
@@ -354,12 +354,16 @@ export class PoolOperations {
   async burnWithUsage(): Promise<PoolBurn> {
     const [burn, antigravity] = await Promise.all([
       this.burn(),
-      this.readAntigravity?.(),
+      this.antigravityQuota(),
     ]);
     return antigravity === undefined ? burn : { ...burn, antigravity };
   }
 
-  private async burn(): Promise<PoolBurn> {
+  async antigravityQuota(): Promise<AntigravityQuota | undefined> {
+    return this.readAntigravity?.();
+  }
+
+  async burn(): Promise<PoolBurn> {
     const now = this.now();
     const empty = (): ProviderBurn => ({
       pct: null,

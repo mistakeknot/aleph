@@ -153,9 +153,7 @@ it("shows the read-only Antigravity bucket, remaining value, reset, age and unkn
   vi.spyOn(Date, "now").mockReturnValue(Date.parse("2100-01-01T01:00:00.000Z"));
   const reset = "2100-01-01T02:00:00.000Z";
   const slot = render([], {
-    "status.get": () => ({
-      ...status([]),
-      antigravity: {
+    "antigravity.get": () => ({
         profileLabel: "Antigravity confined",
         buckets: [
           {
@@ -169,7 +167,6 @@ it("shows the read-only Antigravity bucket, remaining value, reset, age and unkn
             burnRatePercentPerHour: null,
           },
         ],
-      },
     }),
   });
   expect(await slot.findByText("Antigravity confined")).toBeTruthy();

@@ -125,8 +125,9 @@ it("projects the same Antigravity observation in status RPC and both pool JSON c
           ],
         },
       });
-      const status = statusSchema.parse(
-        await host.harness.behavior.callRpc("status.get", null),
+      const usage = await host.harness.behavior.callRpc(
+        "antigravity.get",
+        null,
       );
       const cliStatus = await host.harness.behavior.runCli([
         "status",
@@ -137,27 +138,29 @@ it("projects the same Antigravity observation in status RPC and both pool JSON c
       expect(cliBurn.exitCode).toBe(0);
       const statusJson = statusReportSchema.parse(JSON.parse(cliStatus.stdout));
       const burnJson = burnSchema.parse(JSON.parse(cliBurn.stdout));
-      expect(status).toMatchObject({
-        accounts: [],
-        antigravity: {
-          profileLabel,
-          buckets: [
-            {
-              label: "Model quota",
-              remainingPercent: 75,
-              resetsAt: sample.reset,
-              sampleAgeMs: sample.age,
-              stale: sample.stale,
-              burnRatePercentPerHour: sample.expected,
-            },
-          ],
-        },
+      expect(statusJson.accounts).toEqual([]);
+      expect(usage).toMatchObject({
+        profileLabel,
+        buckets: [
+          {
+            label: "Model quota",
+            remainingPercent: 75,
+            resetsAt: sample.reset,
+            sampleAgeMs: sample.age,
+            stale: sample.stale,
+            burnRatePercentPerHour: sample.expected,
+          },
+        ],
       });
-      expect(statusJson.antigravity).toEqual(status.antigravity);
-      expect(burnJson.antigravity).toEqual(status.antigravity);
+      expect(statusJson.antigravity).toEqual(usage);
+      expect(burnJson.antigravity).toEqual(usage);
       expect(burnJson.claude.pct).toBeNull();
       expect(burnJson.codex.pct).toBeNull();
     }
+    read.mockClear();
+    await host.harness.behavior.callRpc("status.get", null);
+    await host.harness.behavior.callRpc("burn.get", null);
+    expect(read).not.toHaveBeenCalled();
     read.mockRejectedValue(new Error("unavailable"));
     const missing = await host.harness.behavior.runCli(["burn", "--json"]);
     expect(JSON.parse(missing.stdout)).toMatchObject({

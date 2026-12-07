@@ -841,7 +841,9 @@ export function registerPoolCli(
             attempt(async () => {
               const [poolStatus, routedThreadsWithoutLocalLogin] =
                 await Promise.all([
-                  operations.statusWithUsage(),
+                  input.options.json
+                    ? operations.statusWithUsage()
+                    : operations.status(),
                   operations.routedThreadsWithoutLocalLogin(),
                 ]);
               const status: PoolStatusReport = {
@@ -863,7 +865,9 @@ export function registerPoolCli(
           options: { json: JSON_OPTION },
           run: (input) =>
             attempt(async () => {
-              const burn = await operations.burnWithUsage();
+              const burn = await (input.options.json
+                ? operations.burnWithUsage()
+                : operations.burn());
               return {
                 exitCode: 0,
                 stdout: input.options.json
