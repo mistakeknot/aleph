@@ -7,8 +7,8 @@ there are no third party Python dependencies. These commands run from this direc
     bin/orch snapshot --json --config /absolute/operator.toml
     bin/orch-config-check --config /absolute/operator.toml --consumers /absolute/consumers.toml
 
-The generation store is beside the configured operator.toml. Snapshot output contains
-bytes, never paths. Discard unregisters a staged generation; gc subsequently removes
+The generation store is beside the configured operator.toml. Snapshot output contains the full operator configuration (treat it as private) as
+bytes, never store paths. Discard unregisters a staged generation; gc subsequently removes
 it if it is neither active nor previous. Rendering and gc share the publication lock.
 Apply releases that lock after publication and directory sync, before any reload.
 Consumer status compares reported hashes with the currently active generation.

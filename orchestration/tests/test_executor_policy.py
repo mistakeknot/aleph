@@ -803,6 +803,30 @@ class DecideTests(ToolCase):
         self.assertIn('running count unavailable', d['reason'])
 
 
+class ReservedAccountTests(ToolCase):
+    MONDAY_NOON_PACIFIC = 1796673600000
+
+    def usable(self, ident):
+        return EH.usability(account(ident=ident, five=0.2), self.MONDAY_NOON_PACIFIC, self.policy)
+
+    def test_reserved_prefix_is_empty_by_default(self):
+        with patch.dict(os.environ, {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'on'}):
+            os.environ.pop('EXECUTOR_HEADROOM_RESERVED_ACCOUNTS', None)
+            self.assertEqual(EH.reserved_accounts(), ())
+            self.assertIsNone(self.usable('zz11aa22-0000'))
+
+    def test_reserved_prefix_blocks_only_matching_accounts_on_reserved_days(self):
+        env = {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'on', 'EXECUTOR_HEADROOM_RESERVED_ACCOUNTS': ' zz11aa22 , ,qq33'}
+        with patch.dict(os.environ, env):
+            self.assertEqual(EH.reserved_accounts(), ('zz11aa22', 'qq33'))
+            self.assertEqual(self.usable('zz11aa22-0000'), 'reserved-mon-wed')
+            self.assertEqual(self.usable('qq33-0000'), 'reserved-mon-wed')
+            self.assertIsNone(self.usable('other-0000'))
+            thursday = self.MONDAY_NOON_PACIFIC + 3 * 86400000
+            acct = dict(account(ident='zz11aa22-0000', five=0.2), observedAt=thursday - 60000)
+            self.assertIsNone(EH.usability(acct, thursday, self.policy))
+
+
 class PickTests(ToolCase):
     def pick(self):
         return EH.pick('c1', now_ms(), self.policy)

@@ -29,7 +29,8 @@ Rules:
     above the pooled weekly headroom: 1 - the mean weekly utilization of the usable accounts, minus
     pace_penalty when their combined weekly pace is over 1.0. Per-account pace guards still apply.
   * Claude card-week rules (times are America/Los_Angeles):
-    the Max account whose id starts with e5e79d40 is reserved Monday to Wednesday and counts as not
+    a Claude account whose id starts with a prefix listed in EXECUTOR_HEADROOM_RESERVED_ACCOUNTS (comma
+    separated, empty by default) is reserved Monday to Wednesday and counts as not
     usable then ("reserved-mon-wed"). Until the next Thursday noon, about a third of each Claude
     account's weekly window is kept: that third is subtracted from the account's headroom and its mean
     from the pooled headroom. The keep does not apply when the window resets before that noon.
@@ -135,7 +136,6 @@ PRESSURE_FILE = policy_lib.PRESSURE_FILE
 COORDINATOR_MARKER = policy_lib.COORDINATOR_MARKER
 SEAT_MARKER = policy_lib.SEAT_MARKER
 POOLED_PROVIDERS = ("claude",)
-RESERVED_ACCOUNTS = ("e5e79d40",)
 RESERVED_DAYS = (0, 1, 2)
 THURSDAY_KEEP = 1.0 / 3.0
 KEEP_SUSPENDED_UNTIL_MS = 0
@@ -422,6 +422,11 @@ def pacific_time(now):
     return datetime.datetime.fromtimestamp(now / 1000.0, PACIFIC)
 
 
+def reserved_accounts():
+    raw = os.environ.get("EXECUTOR_HEADROOM_RESERVED_ACCOUNTS", "")
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
 def reserved_day(now):
     """True from Monday 00:00 to Wednesday 24:00 Pacific."""
     return pacific_time(now).weekday() in RESERVED_DAYS
@@ -467,7 +472,7 @@ def usability(acct, now, policy):
     if seen is None or now - seen > policy.stale_ms:
         return "stale"
     if acct.get("provider") == "claude" and weekly_rules_enabled() and reserved_day(now) \
-            and str(acct.get("id") or "").startswith(RESERVED_ACCOUNTS):
+            and str(acct.get("id") or "").startswith(reserved_accounts()):
         return "reserved-mon-wed"
     return None
 
