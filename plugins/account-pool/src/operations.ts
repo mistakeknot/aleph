@@ -4,6 +4,7 @@ import type {
   AccountAddInput,
   AccountSecret,
   AccountSummary,
+  AntigravityQuota,
   HubTokenSummary,
   LoginTarget,
   PoolBurn,
@@ -97,6 +98,9 @@ export class PoolOperations {
     > = async () => null,
     private readonly affinity?: PoolAffinityStore,
     private readonly samples?: QuotaSampleStore,
+    private readonly readAntigravity?: () => Promise<
+      AntigravityQuota | undefined
+    >,
   ) {}
 
   async add(input: AccountAddInput): Promise<Account> {
@@ -339,7 +343,23 @@ export class PoolOperations {
     };
   }
 
-  async burn(): Promise<PoolBurn> {
+  async statusWithUsage(): Promise<PoolStatus> {
+    const [status, antigravity] = await Promise.all([
+      this.status(),
+      this.readAntigravity?.(),
+    ]);
+    return antigravity === undefined ? status : { ...status, antigravity };
+  }
+
+  async burnWithUsage(): Promise<PoolBurn> {
+    const [burn, antigravity] = await Promise.all([
+      this.burn(),
+      this.readAntigravity?.(),
+    ]);
+    return antigravity === undefined ? burn : { ...burn, antigravity };
+  }
+
+  private async burn(): Promise<PoolBurn> {
     const now = this.now();
     const empty = (): ProviderBurn => ({
       pct: null,

@@ -170,13 +170,13 @@ export function createRpcHandlers(
     "codexLogin.cancel": (input) => ({
       cancelled: codexLogin.cancel(input),
     }),
-    "status.get": () => operations.status(),
+    "status.get": () => operations.statusWithUsage(),
     "status.routedThreads": () => operations.routedThreadsWithoutLocalLogin(),
     "switches.list": ({ limit }) => operations.switchLog(limit),
     "token.rotate": ({ machine }) => operations.rotateToken(machine),
     "bypass.set": ({ threadId, bypassed }) =>
       operations.setBypass(threadId, bypassed),
     "bypass.get": ({ threadId }) => operations.getBypass(threadId),
-    "burn.get": () => operations.burn(),
+    "burn.get": () => operations.burnWithUsage(),
   };
 }

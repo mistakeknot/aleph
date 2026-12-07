@@ -248,6 +248,7 @@ describe("custom agents that report usage", () => {
   it.each([
     { command: "agy", expected: true },
     { command: "agy-wrapper", dialect: "antigravity", expected: true },
+    { id: "agy", command: "agy-wrapper", expected: true },
     { command: "agy-wrapper", expected: false },
     { command: "agy", providerUsage: false, expected: false },
   ])(

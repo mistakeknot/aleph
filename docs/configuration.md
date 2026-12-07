@@ -850,9 +850,9 @@ selection), `reasoningCli` (launch-time reasoning flags), `nativeReasoning`
 `/compact` otherwise), `providerUsage`, and `dialect` (`cursor`, `opencode`,
 `omp`, `grok`, or `antigravity`).
 
-An Antigravity entry that launches `agy` directly advertises subscription
-usage automatically. For a wrapper or registry command, set
-`"dialect": "antigravity"` on the existing custom agent. The usage check runs
+An Antigravity entry named `agy` or one that launches `agy` directly advertises
+subscription usage automatically when its dialect is left unset. Other wrapper
+or registry entries can set `"dialect": "antigravity"`. The usage check runs
 the signed-in machine's `agy` with its native `/usage` command. BB uses the
 configured absolute path for a direct `agy` launch, or PATH for a wrapper.
 The check requires version 1.5.20 and does not pass HTTP proxy settings.

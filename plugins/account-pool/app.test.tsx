@@ -149,6 +149,37 @@ function render(
   );
 }
 
+it("shows the read-only Antigravity bucket, remaining value, reset, age and unknown rate", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2100-01-01T01:00:00.000Z"));
+  const reset = "2100-01-01T02:00:00.000Z";
+  const slot = render([], {
+    "status.get": () => ({
+      ...status([]),
+      antigravity: {
+        profileLabel: "Antigravity confined",
+        buckets: [
+          {
+            id: "models:5h",
+            label: "Model quota",
+            remainingPercent: 75,
+            resetsAt: reset,
+            observedAt: Date.now() - 30_000,
+            sampleAgeMs: 30_000,
+            stale: false,
+            burnRatePercentPerHour: null,
+          },
+        ],
+      },
+    }),
+  });
+  expect(await slot.findByText("Antigravity confined")).toBeTruthy();
+  expect(slot.getByText("Model quota")).toBeTruthy();
+  expect(slot.getByText("75% remaining")).toBeTruthy();
+  expect(slot.getByText("Sampled 30s ago")).toBeTruthy();
+  expect(slot.getByText("Burn rate unknown")).toBeTruthy();
+  expect(slot.container.querySelector("time")?.dateTime).toBe(reset);
+});
+
 describe("Account Pool parent banner", () => {
   const PARENT_URL = "http://127.0.0.1:25231/api/v1/plugins/account-pool/http";
 

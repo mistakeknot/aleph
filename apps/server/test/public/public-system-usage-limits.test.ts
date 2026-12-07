@@ -141,7 +141,9 @@ describe("GET /api/v1/system/usage-limits", () => {
         const expected = (rate: number | null) => ({
           "acp-antigravity": {
             status: "ok",
-            windows: [{ usedPercent, burnRatePercentPerHour: rate }],
+            windows: [
+              { observedAt, usedPercent, burnRatePercentPerHour: rate },
+            ],
           },
         });
         expect(await read()).toMatchObject(expected(null));

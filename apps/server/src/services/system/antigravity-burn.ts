@@ -27,6 +27,7 @@ export function createAntigravityBurnTracker() {
         window.usedPercent >= before.usedPercent;
       return {
         ...window,
+        observedAt,
         burnRatePercentPerHour: comparable
           ? ((window.usedPercent - before.usedPercent) * 3_600_000) / elapsedMs
           : null,

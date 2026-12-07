@@ -80,6 +80,7 @@ import type { accountPoolRpcContract } from "./src/rpc.js";
 import type { OAuthLoginStart } from "./src/oauth-login.js";
 import type { CodexDeviceLoginStart } from "./src/codex-device-login.js";
 import {
+  ANTIGRAVITY_STALE_AFTER_MS,
   DEFAULT_ACCOUNT_POOL_CONFIG,
   limitWindowSlotSchema,
   modelFamilySchema,
@@ -228,6 +229,92 @@ function resetLabel(timestamp: number | null): string {
   return `resets ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(timestamp)}`;
 }
 const STATUS_CACHE_KEY = "account-pool:status";
+
+function AntigravityQuotaSection({
+  quota,
+  refresh,
+}: {
+  quota: NonNullable<PoolStatus["antigravity"]>;
+  refresh: () => void;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <section
+      aria-label="Google subscription quota"
+      className="space-y-3 rounded-lg border border-border px-4 py-3"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-foreground">
+            Google subscription quota
+          </h2>
+          <p className="text-xs text-muted-foreground">{quota.profileLabel}</p>
+        </div>
+        <Button size="sm" variant="outline" onClick={refresh}>
+          Refresh quota
+        </Button>
+      </div>
+      {quota.buckets.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          Quota reading unavailable
+        </p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {quota.buckets.map((bucket) => {
+            const age =
+              bucket.observedAt === null
+                ? bucket.sampleAgeMs
+                : Math.max(bucket.sampleAgeMs ?? 0, now - bucket.observedAt);
+            const stale =
+              bucket.stale ||
+              (age !== null && age > ANTIGRAVITY_STALE_AFTER_MS) ||
+              (bucket.resetsAt !== null && Date.parse(bucket.resetsAt) <= now);
+            const rate = stale ? null : bucket.burnRatePercentPerHour;
+            return (
+              <li key={bucket.id} className="space-y-1 py-2 text-xs">
+                <div className="flex flex-wrap justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    {bucket.label}
+                  </span>
+                  <span className="tabular-nums">
+                    {Number(bucket.remainingPercent.toFixed(1))}% remaining
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+                  {bucket.resetsAt === null ? (
+                    <span>Reset unknown</span>
+                  ) : (
+                    <span>
+                      Resets{" "}
+                      <time dateTime={bucket.resetsAt}>
+                        {new Date(bucket.resetsAt).toLocaleString()}
+                      </time>
+                    </span>
+                  )}
+                  <span>
+                    {age === null
+                      ? "Sample age unknown"
+                      : `Sampled ${Math.floor(age / 1_000)}s ago`}
+                  </span>
+                  {stale ? <span>Stale reading</span> : null}
+                  <span>
+                    {rate === null
+                      ? "Burn rate unknown"
+                      : `${Number(rate.toFixed(1))} percentage points/hour`}
+                  </span>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 function readCachedStatus(): PoolStatus | null {
   try {
@@ -1258,6 +1345,12 @@ function AccountPoolSettings() {
   const proxying = parent !== null && parent.mode === "proxy";
   return (
     <div className="w-full space-y-6">
+      {statusIsCached || status?.antigravity === undefined ? null : (
+        <AntigravityQuotaSection
+          quota={status.antigravity}
+          refresh={() => void refresh()}
+        />
+      )}
       {parent === null ? null : (
         <div className="rounded-lg border border-border px-4 py-3">
           <div className="flex items-start justify-between gap-4">

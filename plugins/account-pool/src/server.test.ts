@@ -67,6 +67,108 @@ interface Fixture {
 const cleanups: Array<() => Promise<void>> = [];
 const NEW_ACCOUNT = { kind: "add", label: null, priority: 100 } as const;
 
+it("projects the same Antigravity observation in status RPC and both pool JSON commands", async () => {
+  const now = 4_102_440_000_000;
+  const profileLabel = "Antigravity confined";
+  const resetsAt = new Date(now + 3_600_000).toISOString();
+  const read = vi.fn();
+  const host = createFakePluginHost({
+    pluginId: "account-pool",
+    sdk: {
+      ...sdkStubs(),
+      providers: {
+        list: async () => [
+          {
+            id: "acp-agy",
+            pluginId: "provider-acp",
+            displayName: profileLabel,
+          },
+        ],
+      },
+      system: { ...sdkStubs().system, usageLimits: read },
+    },
+  });
+  await createAccountPoolPlugin({ now: () => now })(host.bb);
+  try {
+    for (const sample of [
+      {
+        age: 30_000,
+        rate: null,
+        reset: resetsAt,
+        stale: false,
+        expected: null,
+      },
+      { age: 30_000, rate: 15, reset: resetsAt, stale: false, expected: 15 },
+      { age: 61_000, rate: 15, reset: resetsAt, stale: true, expected: null },
+      {
+        age: 30_000,
+        rate: 15,
+        reset: new Date(now).toISOString(),
+        stale: true,
+        expected: null,
+      },
+      { age: 30_000, rate: 15, reset: null, stale: false, expected: null },
+      { age: null, rate: 15, reset: resetsAt, stale: true, expected: null },
+    ]) {
+      read.mockResolvedValue({
+        "acp-agy": {
+          status: "ok",
+          windows: [
+            {
+              antigravityBucketId: "models:5h",
+              label: "Model quota",
+              usedPercent: 25,
+              resetsAt: sample.reset,
+              observedAt: sample.age === null ? undefined : now - sample.age,
+              burnRatePercentPerHour: sample.rate,
+            },
+          ],
+        },
+      });
+      const status = statusSchema.parse(
+        await host.harness.behavior.callRpc("status.get", null),
+      );
+      const cliStatus = await host.harness.behavior.runCli([
+        "status",
+        "--json",
+      ]);
+      const cliBurn = await host.harness.behavior.runCli(["burn", "--json"]);
+      expect(cliStatus.exitCode).toBe(0);
+      expect(cliBurn.exitCode).toBe(0);
+      const statusJson = statusReportSchema.parse(JSON.parse(cliStatus.stdout));
+      const burnJson = burnSchema.parse(JSON.parse(cliBurn.stdout));
+      expect(status).toMatchObject({
+        accounts: [],
+        antigravity: {
+          profileLabel,
+          buckets: [
+            {
+              label: "Model quota",
+              remainingPercent: 75,
+              resetsAt: sample.reset,
+              sampleAgeMs: sample.age,
+              stale: sample.stale,
+              burnRatePercentPerHour: sample.expected,
+            },
+          ],
+        },
+      });
+      expect(statusJson.antigravity).toEqual(status.antigravity);
+      expect(burnJson.antigravity).toEqual(status.antigravity);
+      expect(burnJson.claude.pct).toBeNull();
+      expect(burnJson.codex.pct).toBeNull();
+    }
+    read.mockRejectedValue(new Error("unavailable"));
+    const missing = await host.harness.behavior.runCli(["burn", "--json"]);
+    expect(JSON.parse(missing.stdout)).toMatchObject({
+      antigravity: { profileLabel, buckets: [] },
+    });
+    expect(read).toHaveBeenCalledWith({ providerId: "acp-agy" });
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});
+
 describe("attempt receipts", () => {
   it.each(["terminal", "early", "malformed", "wrong-content-type"])(
     "records synthetic Codex metadata and %s stream cancellation",
