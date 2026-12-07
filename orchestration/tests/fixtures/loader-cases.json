@@ -1,0 +1,24 @@
+[
+  {
+    "changes": {},
+    "valid": true
+  },
+  {
+    "changes": {
+      "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "valid": false
+  },
+  {
+    "changes": {
+      "platform": "unsupported"
+    },
+    "valid": false
+  },
+  {
+    "changes": {
+      "unknown": true
+    },
+    "valid": false
+  }
+]

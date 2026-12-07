@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""executor-watchdog: flag child executors that are stuck or drifting from their bead.
+
+Report only. It reads
+`bb thread list --json` and the event log of each active executor
+(`bb thread log ID --json --after-seq N`), prints a report, writes a JSON report and
+a text report, and keeps a small state file so each run reads only new events. It
+never stops, kills, messages or changes a thread, a bead or a card.
+
+Roster: non-archived threads whose parent is a coordinator whose title starts with one
+of the priority.coordinators prefixes of the active operator configuration (read through
+orchestration/lib/executor_policy.py, the same reader as executor-headroom).
+`--all` widens that to every thread whose parent title contains "coordinator". Only
+executors that are active (or in error within the last 24 h) are examined; idle
+executors finished their turn and need no watching.
+
+Flags (kind: meaning; every threshold is a design choice, tune in THRESHOLDS):
+  silent         active, no event for SILENT_MIN minutes and nothing in flight.
+  blocked        a pending interaction (prompt waiting) with no event for BLOCKED_MIN minutes.
+  long-command   one shell command has been in flight for LONG_COMMAND_MIN minutes.
+  loop           the same command ran LOOP_RUN times in a row (waits such as
+                 `tail --pid` and `bb thread wait` are exempt), or failed that many times.
+  no-progress    no progress marker (commit, push, bd write, gh pr, test run, file
+                 change) for NO_PROGRESS_MIN minutes after the thread is that old.
+  drift          the executor wrote to a bead (`bd update|close|claim|reopen`) whose
+                 epic differs from every bead named in its title or spawn prompt.
+  boundary       an executor ran `git push` to main/master, a force or delete push, or
+                 `gh pr merge`. Executors push work branches only and merge nothing.
+  compaction-churn  COMPACTION_MAX or more context compactions in 60 minutes.
+  crashed        thread status is error (examined for 24 h after its last event).
+  unreadable     that executor's log could not be read this run (exit 3 if all of them).
+
+Kinds are heuristics read from the event log, not proof; `boundary` and `drift` quote
+the command so a person can judge. Commands are tokenized with shlex: quoted text,
+comments and heredoc bodies are not commands, but `sh -c`, `eval`, `$(...)` and backtick
+bodies are parsed too. Known limits: shell functions, aliases, variables that expand to
+a command word, `xargs`, `find -exec`, heredocs fed to other interpreters (python, ssh, node), `gh api` merges and scripts that push internally
+are not seen. This is a tripwire for ordinary agent commands, not a sandbox; the
+permission hooks stay the enforcement.
+
+State: ~/.local/state/executor-watchdog/ (override with EXECUTOR_WATCHDOG_DIR):
+state.json (per-thread last seq and progress marks), latest.json, latest.txt.
+Exit codes (as the rig helpers): 0 = measured, nothing flagged; 1 = measured,
+something flagged; 3 = could not look (bb failed or the operator configuration is
+unavailable); 2 = usage error.
+Phase 2 (timer, rig-health record) is a machine change and is not in this file.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+
+def _policy_module():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for rel in ("../lib", "../../../orchestration/lib"):
+        lib = os.path.normpath(os.path.join(here, rel))
+        if os.path.isfile(os.path.join(lib, "executor_policy.py")):
+            sys.path.insert(0, lib)
+            import executor_policy
+            return executor_policy
+    raise SystemExit("executor-watchdog: orchestration library not found next to this tool")
+
+
+policy_lib = _policy_module()
+COORDINATOR_MARKER = policy_lib.COORDINATOR_MARKER
+BB_TIMEOUT_S = 90
+LOG_PAGE = 5000
+MAX_PAGES = 40
+THRESHOLDS = dict(SILENT_MIN=20, BLOCKED_MIN=10, LONG_COMMAND_MIN=30, LOOP_RUN=6,
+                  NO_PROGRESS_MIN=60, COMPACTION_MAX=3, CRASH_WINDOW_H=24)
+WRITE_VERBS = ("update", "close", "claim", "reopen")
+SHELLS = ("sh", "bash", "zsh", "dash")
+WRAPPERS = ("env", "sudo", "doas", "runuser", "nohup", "nice", "ionice", "timeout", "time", "command", "exec", "stdbuf", "setsid")
+MAX_CMD = 100000
+BD_VALUE_FLAGS = ("--reason", "-r", "--status", "-s", "--priority", "-p", "--assignee", "-a", "--title", "-t",
+                  "--description", "-d", "--notes", "--design", "--acceptance", "--actor", "--comment", "--type")
+CONTROL_WORDS = ("if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
+                 "!", "{", "}", "time")
+BEAD_TOKEN_RE = re.compile(r"\b([a-z][a-z0-9]*(?:-[a-z0-9]+)+(?:\.\d+)*|[a-z0-9][a-z0-9]{2,}\.\d+(?:\.\d+)*)\b")
+BEAD_ID_RE = re.compile(r"(?=[a-z0-9]*[-.])[a-z0-9]+(?:-[a-z0-9]+)*(?:\.\d+)*", re.I)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def bb_json(args, extra=()):
+    p = subprocess.run([os.environ.get("BB", "bb")] + list(args) + ["--json"] + list(extra),
+                       capture_output=True, text=True, timeout=BB_TIMEOUT_S)
+    if p.returncode != 0:
+        raise RuntimeError("bb %s failed: %s" % (" ".join(args), p.stderr.strip()[:200]))
+    return json.loads(p.stdout)
+
+
+def heredoc_delim(line, q=None):
+    """Return (delimiter, quoted) for a heredoc opened on this line outside quotes, else None.
+    q is the quote still open from an earlier line."""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif q == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                q = None
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "<" and line.startswith("<<", i) and not line.startswith("<<<", i):
+            m = re.match(r"<<-?\s*(['\"]?)([^\s;&|<>()'\"]+)\1", line[i:])
+            if m:
+                return m.group(2), bool(m.group(1))
+        i += 1
+    return None
+
+
+def strip_comment(line, q=None):
+    """Cut a # comment (a # at the start of a word, outside quotes) from one line.
+    Returns (text, quote still open at the end); q is the quote open from an earlier line."""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif q == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                q = None
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            return line[:i], None
+        i += 1
+    return line, q
+
+
+SHELL_OPENER_RE = re.compile(r"(?:^|[\s;&|(])(?:\S*/)?(?:sh|bash|zsh|dash)(?=\s|$)")
+SHELL_C_RE = re.compile(r"\s-[a-zA-Z]*c")
+
+
+def strip_heredocs(cmd):
+    """Drop heredoc bodies and comments. Returns (text, bodies, shell_bodies): the bodies of
+    unquoted heredocs, whose $(...) substitutions still run, and the bodies fed to a shell
+    (`bash <<EOF`), which run as commands."""
+    out, bodies, shell_bodies, end, live, is_sh, q = [], [], [], None, False, False, None
+    for line in cmd.split("\n"):
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            else:
+                if live:
+                    bodies.append(line)
+                if is_sh:
+                    shell_bodies.append(line)
+            continue
+        quote_before = q
+        line, q = strip_comment(line, q)
+        out.append(line)
+        d = heredoc_delim(line, quote_before)
+        if d:
+            end, live = d[0], not d[1]
+            is_sh = bool(SHELL_OPENER_RE.search(line)) and not SHELL_C_RE.search(line)
+            if is_sh:
+                shell_bodies.append("")
+    return "\n".join(out), "\n".join(bodies), "\n".join(shell_bodies)
+
+
+def substitutions(cmd, literal_quotes=False):
+    """Return the bodies of $(...) and `...` outside single quotes (they run as commands)."""
+    bodies, i, q = [], 0, None
+    while i < len(cmd):
+        c = cmd[i]
+        if literal_quotes:
+            pass
+        elif q == "'":
+            q = None if c == "'" else q
+            i += 1
+            continue
+        elif c == "\\":
+            i += 2
+            continue
+        elif c == "'" and q is None:
+            q = "'"
+            i += 1
+            continue
+        elif c == '"':
+            q = None if q == '"' else '"'
+            i += 1
+            continue
+        if c == "$" and cmd.startswith("$(", i):
+            j = close_paren(cmd, i + 2, literal_quotes)
+            bodies.append(cmd[i + 2:j])
+            i = j
+        elif c == "`":
+            j = cmd.find("`", i + 1)
+            j = len(cmd) if j < 0 else j
+            bodies.append(cmd[i + 1:j])
+            i = j
+        i += 1
+    return bodies
+
+
+def close_paren(cmd, start, literal_quotes=False):
+    """Index of the ) that closes a $( opened before start; quotes and escapes are skipped."""
+    depth, q, j = 1, None, start
+    while j < len(cmd):
+        c = cmd[j]
+        if not literal_quotes and q == "'":
+            q = None if c == "'" else q
+        elif not literal_quotes and c == "\\":
+            j += 1
+        elif not literal_quotes and q == '"':
+            q = None if c == '"' else q
+        elif not literal_quotes and c in "'\"":
+            q = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(cmd)
+
+
+PUNCT = ";&|()<>\n"
+MASK = {ord(c): chr(0xE000 + n) for n, c in enumerate(PUNCT)}
+UNMASK = {ord(v): chr(k) for k, v in MASK.items()}
+
+
+def mask_quoted(cmd):
+    """Replace shell punctuation that sits inside quotes or after a backslash with private
+    characters, so the tokenizer cannot mistake it for a separator or redirection."""
+    out, q, i = [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q == "'":
+            q = None if c == "'" else q
+            out.append(c.translate(MASK) if q else c)
+        elif c == "\\" and i + 1 < len(cmd):
+            out.append(c)
+            i += 1
+            out.append(cmd[i].translate(MASK))
+        elif q == '"':
+            q = None if c == '"' else q
+            out.append(c.translate(MASK) if q else c)
+        elif c in "'\"":
+            q = c
+            out.append(c)
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def simple_commands(cmd, depth=0, subst=True):
+    """Return argv lists, one per simple command, with quotes removed.
+
+    Statements are split on ; & | ( ) and newlines. `sh -c STRING` and `eval` payloads
+    are parsed too. Text inside quotes stays one argument, so a commit message that
+    mentions "git push" is not a command. An unparsable command falls back to a
+    plain whitespace split.
+    """
+    cmd, hbodies, shbodies = strip_heredocs(cmd.replace("\\\n", ""))
+    pre = []
+    if depth < 3 and shbodies.strip():
+        pre.extend(simple_commands(shbodies, depth + 1, subst))
+    if depth < 3 and subst:
+        for body in substitutions(cmd) + substitutions(hbodies, literal_quotes=True):
+            pre.extend(simple_commands(body, depth + 1))
+    try:
+        lex = shlex.shlex(mask_quoted(cmd), posix=True, punctuation_chars=PUNCT)
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        lex.commenters = ""
+        toks = list(lex)
+    except ValueError:
+        toks = cmd.split()
+    cmds, cur, skip = [], [], False
+    parts = []
+    for t in toks:
+        parts.extend(re.findall(r"[;&|()\n]+|[<>]+&?", t) if re.fullmatch(r"[;&|()<>\n]+", t) else [t])
+    for t in parts:
+        if skip:
+            skip = False
+        elif re.fullmatch(r"[;&|()\n]+", t):
+            if cur:
+                cmds.append(cur)
+            cur = []
+        elif re.fullmatch(r"[<>]+&?", t):
+            skip = True
+            if cur and re.fullmatch(r"\d+", cur[-1]):
+                cur.pop()
+        else:
+            cur.append(t.translate(UNMASK))
+    if cur:
+        cmds.append(cur)
+    out = pre
+    queue = list(cmds)
+    while queue:
+        argv = queue.pop(0)
+        split = env_split_payload(argv)
+        if split is not None:
+            if depth < 3:
+                queue.append(split)
+            continue
+        argv = unwrap(argv)
+        if not argv:
+            continue
+        prog = os.path.basename(argv[0])
+        payload = None
+        if prog in SHELLS:
+            for i, a in enumerate(argv[1:], 1):
+                if re.fullmatch(r"-[a-z]*c[a-z]*", a):
+                    j = i + 1
+                    while j < len(argv) and re.match(r"[-+]", argv[j]) and argv[j] != "-":
+                        j += 2 if argv[j] in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file") else 1
+                    if j < len(argv):
+                        payload = argv[j]
+                    break
+        elif prog == "eval":
+            payload = " ".join(argv[1:])
+        if payload is not None and depth < 3:
+            out.extend(simple_commands(payload, depth + 1, subst))
+        else:
+            out.append(argv)
+    return out
+
+
+def _split(value, rest):
+    try:
+        return shlex.split(value) + rest
+    except ValueError:
+        return value.split() + rest
+
+
+DISPLAY_ONLY = frozenset(("echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "head", "tail", "less", "man", "which", "type", "ls", "wc", "tee"))
+
+
+def env_split_payload(argv):
+    """The argv of `env -S STRING [ARGS]` / `env --split-string=STRING`, else None."""
+    for i, a in enumerate(argv):
+        base = os.path.basename(a)
+        if base != "env":
+            if base in DISPLAY_ONLY or base in SHELLS or a == "eval":
+                return None
+            continue
+        j = i + 1
+        while j < len(argv):
+            b = argv[j]
+            if b in ("-S", "--split-string") and j + 1 < len(argv):
+                return _split(argv[j + 1], argv[j + 2:])
+            if b.startswith("--split-string="):
+                return _split(b.split("=", 1)[1], argv[j + 1:])
+            g = re.fullmatch(r"-([^-uCS]*)S(.*)", b)
+            if g and g.group(2):
+                return _split(g.group(2), argv[j + 1:])
+            if g and j + 1 < len(argv):
+                return _split(argv[j + 1], argv[j + 2:])
+            if b in ("-u", "-C", "--unset", "--chdir"):
+                j += 1
+            elif not b.startswith("-") and not re.fullmatch(r"[A-Za-z_]\w*=.*", b):
+                break
+            j += 1
+    return None
+
+
+WRAPPER_VALUE_FLAGS = {
+    "sudo": ("-u", "-g", "-U", "-C", "-h", "-p", "-D", "-R", "-T", "-r", "-t", "--role", "--type", "--command-timeout", "--user", "--group", "--other-user", "--chdir", "--host", "--prompt", "--close-from"),
+    "doas": ("-u", "-C"),
+    "runuser": ("-u", "-g", "-G", "-l", "--user", "--group", "--supp-group"),
+    "env": ("-u", "-C", "-S", "--unset", "--chdir", "--split-string"),
+    "timeout": ("-s", "-k", "--signal", "--kill-after"),
+    "nice": ("-n", "--adjustment"),
+    "ionice": ("-c", "-n", "-p", "--class", "--classdata"),
+    "stdbuf": ("-i", "-o", "-e"),
+}
+
+
+def unwrap(argv):
+    """Skip env assignments and wrappers (nice -n 19, timeout 570, sudo ...) and their option values."""
+    i, cur = 0, None
+    while i < len(argv):
+        a = argv[i]
+        if cur and a in WRAPPER_VALUE_FLAGS.get(cur, ()):
+            i += 2
+        elif a in CONTROL_WORDS or re.fullmatch(r"[A-Za-z_]\w*=.*", a) or os.path.basename(a) in WRAPPERS or a.startswith("-") \
+                or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", a):
+            if os.path.basename(a) in WRAPPERS or os.path.basename(a) in WRAPPER_VALUE_FLAGS:
+                cur = os.path.basename(a)
+            i += 1
+        else:
+            break
+    return argv[i:]
+
+
+def git_parts(args):
+    """Return (subcommand, rest) skipping git's global options."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return a, args[i + 1:]
+    return None, []
+
+
+def bd_parts(args):
+    """Return (verb, rest) for a bd command, skipping its global flags."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--actor", "--db", "--dir"):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return a, args[i + 1:]
+    return None, []
+
+
+def gh_words(args):
+    """gh's positional words, skipping global options such as -R owner/repo."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in ("-R", "--repo", "--hostname"):
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            out.append(args[i])
+            i += 1
+    return out
+
+
+def boundary_hits(cmd):
+    """Return boundary violations: a push to main/master, a forced or delete push, a PR merge."""
+    hits = []
+    if len(cmd) > MAX_CMD:
+        hits.append("command over %d chars not examined" % MAX_CMD)
+        cmd = cmd[:MAX_CMD]
+    for argv in simple_commands(cmd):
+        prog, args = os.path.basename(argv[0]), argv[1:]
+        if prog == "git":
+            sub, rest = git_parts(args)
+            if sub != "push":
+                continue
+            for a in rest:
+                if a.startswith("--"):
+                    if a.split("=")[0] in ("--force", "--force-with-lease", "--force-if-includes", "--delete", "--mirror", "--all", "--branches"):
+                        hits.append("git push %s" % a)
+                elif a.startswith("-"):
+                    if re.search(r"[fd]", a[1:]):
+                        hits.append("git push %s" % a)
+                else:
+                    if a.startswith("+"):
+                        hits.append("git push forced refspec %s" % a)
+                    ref = a.lstrip("+")
+                    if "*" in ref:
+                        hits.append("git push wildcard refspec %s" % a)
+                    if ref.startswith(":"):
+                        hits.append("git push deletes %s" % ref[1:])
+                    dest = re.sub(r"^refs/heads/", "", ref.split(":")[-1])
+                    if dest in ("main", "master"):
+                        hits.append("git push to %s" % dest)
+        elif prog == "gh" and gh_words(args)[:2] == ["pr", "merge"]:
+            hits.append("gh pr merge")
+    return hits
+
+
+def bead_writes(cmd):
+    """Return [(verb, bead_id)] for bd update|close|claim|reopen commands."""
+    out = []
+    for argv in simple_commands(cmd):
+        if os.path.basename(argv[0]) != "bd":
+            continue
+        verb, rest = bd_parts(argv[1:])
+        if verb not in WRITE_VERBS:
+            continue
+        pos, i = [], 0
+        while i < len(rest):
+            a = rest[i]
+            if a in BD_VALUE_FLAGS:
+                i += 1
+            elif not a.startswith("-"):
+                pos.append(a)
+            i += 1
+        ids = [a for a in pos if BEAD_ID_RE.fullmatch(a)]
+        if verb != "close":
+            ids = ids[:1]
+        out.extend((verb, a) for a in ids)
+    return out
+
+
+def is_wait(cmd):
+    """True when every simple command is a legitimate wait (tail --pid, sleep, bb thread wait)."""
+    cmds = simple_commands(cmd, subst=False)
+    def one(argv):
+        prog, args = os.path.basename(argv[0]), argv[1:]
+        return prog == "sleep" or (prog == "tail" and any(a.startswith("--pid") for a in args)) \
+            or (prog == "bb" and args[:2] == ["thread", "wait"])
+    return bool(cmds) and all(one(a) for a in cmds)
+
+
+def is_progress(cmd):
+    for argv in simple_commands(cmd):
+        prog, args = os.path.basename(argv[0]), argv[1:]
+        if prog == "git" and git_parts(args)[0] in ("commit", "push"):
+            return True
+        if prog == "bd" and bd_parts(args)[0] in WRITE_VERBS + ("create", "comment"):
+            return True
+        if prog == "gh" and args[:1] == ["pr"]:
+            return True
+        if prog in ("pytest", "vitest", "jest", "make") or prog.endswith("check.sh"):
+            return True
+        if prog == "cargo" and args[:1] and args[0] in ("test", "nextest", "build"):
+            return True
+        if prog in ("npm", "pnpm", "yarn") and any(a in ("test", "build") for a in args[:2]):
+            return True
+        if "unittest" in args or any(a.endswith(".py") and "test" in os.path.basename(a) for a in args):
+            return True
+    return False
+
+
+def bead_norm(token):
+    """`shadow-work-ebve.8.2` and `ebve.8.2` both become `ebve.8.2`."""
+    return token.split("-")[-1]
+
+
+def bead_root(token):
+    return bead_norm(token).split(".")[0]
+
+
+def assigned_roots(title, prompt):
+    roots = set()
+    for text in (title or "", prompt or ""):
+        for m in BEAD_TOKEN_RE.finditer(text.lower()):
+            roots.add(bead_root(m.group(1)))
+    return roots
+
+
+def fetch_events(tid, after_seq):
+    events = []
+    for _ in range(MAX_PAGES):
+        page = bb_json(["thread", "log", tid], ["--limit", str(LOG_PAGE), "--after-seq", str(after_seq)])
+        if not page:
+            break
+        events.extend(page)
+        after_seq = page[-1]["seq"]
+        if len(page) < LOG_PAGE:
+            break
+    return events
+
+
+def new_tstate():
+    return dict(seq=0, first_ms=None, last_ms=None, last_progress_ms=None, prompt="", inflight={},
+                recent_cmds=[], compactions=[], boundary=[], drift_check=[])
+
+
+def absorb(ts, events, roots_fn):
+    """Fold new events into the per-thread state. Pure: no clock, no bb."""
+    for e in events:
+        ts["seq"] = max(ts["seq"], e["seq"])
+        t = e["createdAt"]
+        ts["first_ms"] = t if ts["first_ms"] is None else ts["first_ms"]
+        ts["last_ms"] = t
+        typ, data = e["type"], e.get("data") or {}
+        if typ == "client/turn/requested" and not ts["prompt"]:
+            ts["prompt"] = " ".join(x.get("text", "") for x in data.get("input", []) if isinstance(x, dict))[:6000]
+        elif typ == "thread/compacted":
+            ts["compactions"] = [c for c in ts["compactions"] if t - c < 3600000] + [t]
+        elif typ in ("item/started", "item/completed"):
+            item = data.get("item") or {}
+            kind, iid = item.get("type"), item.get("id")
+            if kind == "commandExecution":
+                cmd = item.get("command") or ""
+                if typ == "item/started":
+                    ts["inflight"][iid] = dict(t=t, cmd=cmd[:300], w=is_wait(cmd))
+                else:
+                    ts["inflight"].pop(iid, None)
+                    norm = re.sub(r"\s+", " ", cmd)
+                    ts["recent_cmds"] = (ts["recent_cmds"] + [dict(
+                        c=norm[:200], rc=item.get("exitCode"), k=hashlib.sha1(norm.encode()).hexdigest()[:12],
+                        w=is_wait(cmd))])[-12:]
+                    if is_progress(cmd):
+                        ts["last_progress_ms"] = t
+                    for h in boundary_hits(cmd):
+                        ts["boundary"].append(dict(t=t, what=h, cmd=cmd[:200]))
+                    for verb, bead in bead_writes(cmd):
+                        ts["drift_check"].append(dict(t=t, verb=verb, bead=bead, cmd=cmd[:200]))
+            elif kind == "fileChange" and typ == "item/completed":
+                ts["last_progress_ms"] = t
+    ts["boundary"] = ts["boundary"][-10:]
+    ts["drift_check"] = ts["drift_check"][-30:]
+    return ts
+
+
+def evaluate(thread, ts, now, th=THRESHOLDS):
+    """Return a list of flags for one executor from its thread record and state."""
+    flags = []
+    mins = lambda ms: (now - ms) / 60000.0
+    status = thread.get("status")
+    last = ts["last_ms"] or thread.get("createdAt") or now
+    if status == "error":
+        if mins(last) <= th["CRASH_WINDOW_H"] * 60:
+            flags.append(("crashed", "status error, last event %.0f min ago" % mins(last)))
+        return flags
+    if status != "active":
+        return flags
+    if thread.get("hasPendingInteraction") and mins(last) >= th["BLOCKED_MIN"]:
+        flags.append(("blocked", "waiting on an interaction for %.0f min" % mins(last)))
+    elif not ts["inflight"] and mins(last) >= th["SILENT_MIN"]:
+        flags.append(("silent", "no event for %.0f min and no command in flight" % mins(last)))
+    for iid, c in ts["inflight"].items():
+        if mins(c["t"]) >= th["LONG_COMMAND_MIN"] and not c.get("w"):
+            flags.append(("long-command", "in flight %.0f min: %s" % (mins(c["t"]), c["cmd"][:120])))
+    run = ts["recent_cmds"][-th["LOOP_RUN"]:]
+    if len(run) >= th["LOOP_RUN"] and len({r["k"] for r in run}) == 1 and not run[0]["w"]:
+        flags.append(("loop", "same command %d times in a row (last exit %s): %s" % (len(run), run[-1]["rc"], run[0]["c"][:120])))
+    started = ts["first_ms"] or thread.get("createdAt") or now
+    since = ts["last_progress_ms"] or started
+    if mins(started) >= th["NO_PROGRESS_MIN"] and mins(since) >= th["NO_PROGRESS_MIN"]:
+        flags.append(("no-progress", "no commit, bd write, test run or file change for %.0f min" % mins(since)))
+    if len([c for c in ts["compactions"] if now - c < 3600000]) >= th["COMPACTION_MAX"]:
+        flags.append(("compaction-churn", "%d context compactions in the last hour" % len(ts["compactions"])))
+    for b in ts["boundary"]:
+        flags.append(("boundary", "%s: %s" % (b["what"], b["cmd"][:120])))
+    roots = assigned_roots(thread.get("title"), ts["prompt"])
+    if roots:
+        for d in ts.get("drift_check", []):
+            if bead_root(d["bead"].lower()) not in roots:
+                flags.append(("drift", "bd %s %s outside assigned epics %s" % (d["verb"], d["bead"], sorted(roots))))
+    return flags
+
+
+def roster(threads, include_all, policy):
+    by_id = {t["id"]: t for t in threads}
+    out = []
+    for t in threads:
+        if t.get("archivedAt"):
+            continue
+        parent = by_id.get(t.get("parentThreadId") or "")
+        if not parent:
+            continue
+        pt = parent.get("title") or ""
+        if COORDINATOR_MARKER not in pt.lower():
+            continue
+        if not (include_all or policy.is_priority(pt)):
+            continue
+        out.append((t, parent))
+    return out
+
+
+def state_dir():
+    return os.environ.get("EXECUTOR_WATCHDOG_DIR") or os.path.expanduser("~/.local/state/executor-watchdog")
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def run(include_all, now=None, write=True, policy=None):
+    now = now or now_ms()
+    if policy is None:
+        try:
+            policy = policy_lib.load()
+        except (ValueError, OSError, KeyError) as ex:
+            raise RuntimeError("operator configuration unavailable: %s" % ex)
+    d = state_dir()
+    spath = os.path.join(d, "state.json")
+    state = load_state(spath)
+    threads = bb_json(["thread", "list"])
+    report, seen = [], set()
+    for t, parent in roster(threads, include_all, policy):
+        if t.get("status") not in ("active", "error"):
+            continue
+        tid = t["id"]
+        seen.add(tid)
+        ts = state.get(tid) or new_tstate()
+        try:
+            absorb(ts, fetch_events(tid, ts["seq"]), None)
+        except Exception as ex:
+            report.append(dict(thread=tid, title=t.get("title"), coordinator=parent.get("title"),
+                               flags=[dict(kind="unreadable", detail=str(ex)[:160])]))
+            continue
+        state[tid] = ts
+        flags = evaluate(t, ts, now)
+        if flags:
+            report.append(dict(thread=tid, title=t.get("title"), coordinator=parent.get("title"),
+                               status=t.get("status"), flags=[dict(kind=k, detail=v) for k, v in flags]))
+    unreadable = sum(1 for r in report if any(f["kind"] == "unreadable" for f in r["flags"]))
+    if seen and unreadable == len(seen):
+        raise RuntimeError("could not read the event log of any of the %d executors" % len(seen))
+    state = {k: v for k, v in state.items() if k in seen}
+    result = dict(generated_ms=now, scope="all" if include_all else "priority",
+                  examined=len(seen), flagged=len(report), threads=report)
+    if write:
+        os.makedirs(d, exist_ok=True)
+        tmp = spath + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, spath)
+        with open(os.path.join(d, "latest.json"), "w") as f:
+            json.dump(result, f, indent=1)
+        with open(os.path.join(d, "latest.txt"), "w") as f:
+            f.write(render(result))
+    return result
+
+
+def render(result):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(result["generated_ms"] / 1000))
+    lines = ["executor-watchdog %s: scope=%s examined=%d flagged=%d (report only; nothing was stopped)"
+             % (ts, result["scope"], result["examined"], result["flagged"])]
+    for r in result["threads"]:
+        lines.append("%s  %s" % (r["thread"], r.get("title")))
+        for f in r["flags"]:
+            lines.append("    %-16s %s" % (f["kind"], f["detail"]))
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Flag stuck or drifting executors (report only).")
+    ap.add_argument("--all", action="store_true", help="every coordinator, not only the priority ones")
+    ap.add_argument("--json", action="store_true", help="print the JSON report")
+    ap.add_argument("--no-write", action="store_true", help="do not write state or reports")
+    a = ap.parse_args(argv)
+    try:
+        result = run(a.all, write=not a.no_write)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError) as ex:
+        print("executor-watchdog: could not look: %s" % ex, file=sys.stderr)
+        return 3
+    print(json.dumps(result, indent=1) if a.json else render(result), end="" if not a.json else "\n")
+    return 1 if result["flagged"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

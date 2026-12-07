@@ -1,0 +1,100 @@
+{
+  "schema": "aleph-orchestration/operator-v1",
+  "escalation": {
+    "card_label": "",
+    "via": "vizier"
+  },
+  "approvals": {
+    "document": "~/.config/aleph-orchestration/approvals.md",
+    "keep_list": [
+      "*"
+    ]
+  },
+  "rulings": {
+    "ledger": "~/.local/state/aleph-orchestration/rulings.jsonl",
+    "id_prefix": "r",
+    "attribution_ids": []
+  },
+  "executors": {
+    "per_coordinator_cap": 1,
+    "host_ceiling": 1,
+    "unknown_data_max": 0,
+    "use_account_pool": "auto",
+    "provider": {
+      "low_headroom_switch": 0.3,
+      "reserve": 0.1,
+      "pace_penalty": 0.15,
+      "stale_seconds": 1800
+    },
+    "ladder": [
+      {
+        "floor": 0.1,
+        "allowed": 1,
+        "floor_inclusive": false
+      }
+    ],
+    "priority": {
+      "coordinators": [],
+      "top_rung": 1,
+      "host_ceiling": 1,
+      "cpu_pressure_max": 50.0,
+      "top_rung_overrides": {}
+    },
+    "reservations": []
+  },
+  "seats": {
+    "routing_overlay": "~/.config/aleph-orchestration/routing.overlay.yaml"
+  },
+  "tracker": {
+    "kind": "beads",
+    "hub_dir": "~/hub",
+    "prefix": "work"
+  },
+  "github": {
+    "audit_owners": []
+  },
+  "public_guard": {
+    "extra_patterns_file": ""
+  },
+  "integrations": {
+    "sonnerie": false,
+    "quilan": false,
+    "waits_resolvers": [
+      "gh",
+      "bb-thread",
+      "citadel",
+      "bb-tasks"
+    ],
+    "waits_resolver_dirs": []
+  },
+  "instructions": {
+    "local_overlay_dir": "~/.config/aleph-orchestration/instructions.d",
+    "byte_budgets": {
+      "AGENTS.md": 40000
+    }
+  },
+  "coverage": {
+    "accept_instruction_only": []
+  },
+  "services": {
+    "autarch_serve": {
+      "listen": "127.0.0.1:45002",
+      "project_roots": [
+        "~/projects"
+      ]
+    }
+  },
+  "state": {
+    "root": "~/.local/state/aleph-orchestration",
+    "waits_watch_dir": "",
+    "handoff_rehearse_dir": "",
+    "vizier_dir": "",
+    "receipts_dir": ""
+  },
+  "paths": {
+    "transcripts_dir": "",
+    "report_roots": [],
+    "update_dir": ""
+  },
+  "stewards": []
+}

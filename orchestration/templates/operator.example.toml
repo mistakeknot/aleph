@@ -1,0 +1,137 @@
+schema = "aleph-orchestration/operator-v1"
+
+[operator]
+id = "alex"
+display_name = "Alex"
+unix_user = "alex"
+timezone = "America/New_York"
+presence_window_seconds = 900
+root_shell_assumed = false
+
+[bb]
+cli = "bb"
+data_dir = "~/.bb"
+server_url = "http://127.0.0.1:45001"
+
+[home]
+project_name = "Ops"
+task_prefix = "OPS"
+
+[roles.vizier]
+title_prefix = "Ops | vizier"
+
+[roles.registrar]
+enabled = false
+title_prefix = "Ops | registrar"
+
+[roles.coordinator]
+title_regex = '^[^|]*\|\s*coordinator'
+
+[roles.steward]
+title_format = "{home} | {domain} steward ({bead})"
+
+[escalation]
+card_label = "needs-alex"
+via = "vizier"
+
+[approvals]
+document = "~/.config/aleph-orchestration/approvals.md"
+keep_list = ["*"]
+
+[rulings]
+ledger = "~/.local/state/aleph-orchestration/rulings.jsonl"
+id_prefix = "r"
+attribution_ids = ["alex"]
+
+[executors]
+per_coordinator_cap = 2
+host_ceiling = 6
+unknown_data_max = 1
+use_account_pool = "auto"
+
+[executors.neon]
+enabled = false
+# order = "last-resort" # "first-eligible" tries Neon before Codex and Claude
+# expires_at = "2026-12-31T18:00:00Z" # Optional RFC 3339 cutoff
+
+[executors.provider]
+low_headroom_switch = 0.30
+reserve = 0.10
+pace_penalty = 0.15
+stale_seconds = 1800
+
+[[executors.ladder]]
+floor = 0.50
+allowed = 3
+floor_inclusive = false
+
+[[executors.ladder]]
+floor = 0.25
+allowed = 2
+floor_inclusive = true
+
+[[executors.ladder]]
+floor = 0.10
+allowed = 1
+floor_inclusive = false
+
+[executors.priority]
+coordinators = []
+top_rung = 4
+host_ceiling = 14
+cpu_pressure_max = 50.0
+
+[executors.priority.top_rung_overrides]
+
+[seats]
+routing_overlay = "~/.config/aleph-orchestration/routing.overlay.yaml"
+
+[tracker]
+kind = "beads"
+hub_dir = "~/hub"
+prefix = "ax"
+
+[github]
+audit_owners = []
+
+[public_guard]
+extra_patterns_file = ""
+
+[[hosts]]
+name = "devbox"
+role = "canonical"
+unix_user = "alex"
+
+[hosts.paths]
+"bb.data_dir" = "~/.bb"
+
+[integrations]
+sonnerie = false
+quilan = false
+waits_resolvers = ["gh", "bb-thread", "citadel", "bb-tasks"]
+waits_resolver_dirs = []
+
+[instructions]
+local_overlay_dir = "~/.config/aleph-orchestration/instructions.d"
+
+[instructions.byte_budgets]
+"AGENTS.md" = 40000
+
+[coverage]
+accept_instruction_only = []
+
+[services.autarch_serve]
+listen = "127.0.0.1:45002"
+project_roots = ["~/projects"]
+
+[state]
+root = "~/.local/state/aleph-orchestration"
+waits_watch_dir = ""
+handoff_rehearse_dir = ""
+vizier_dir = ""
+receipts_dir = ""
+
+[paths]
+transcripts_dir = ""
+report_roots = []
+update_dir = ""

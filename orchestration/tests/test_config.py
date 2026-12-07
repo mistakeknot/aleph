@@ -1,0 +1,90 @@
+import copy
+import json
+import os
+from pathlib import Path
+import pwd
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'lib'))
+import orch_config as c
+import orch_platform as platform
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        host = patch.object(platform, 'host_name', return_value='devbox')
+        host.start()
+        self.addCleanup(host.stop)
+        self.source = (ROOT / 'templates/operator.example.toml').read_bytes()
+        self.user = pwd.getpwuid(os.getuid())
+
+    def parse(self, source=None):
+        with patch.object(platform, 'account', return_value=self.user):
+            return c.normalize(source or self.source)
+
+    def test_examples(self):
+        for name in ['templates/operator.example.toml', 'tests/fixtures/alex-full.toml']:
+            result = self.parse((ROOT / name).read_bytes())
+            self.assertEqual(result['operator']['id'], 'alex')
+            self.assertTrue(result['bb']['data_dir'].startswith(self.user.pw_dir))
+            self.assertEqual(result['source_sha256'], c.sha((ROOT / name).read_bytes()))
+
+    def test_unknown_and_cross_fields(self):
+        for old, new in [(b'presence_window_seconds = 900', b'presence_window_seconds = 1'),
+                         (b'reserve = 0.10', b'reserve = 0.20'),
+                         (b'floor = 0.50', b'floor = 0.01'),
+                         (b'allowed = 2', b'allowed = 9'),
+                         (b'host_ceiling = 14', b'host_ceiling = 1'),
+                         (b'timezone = "America/New_York"', b'timezone = "Invalid/Zone"'),
+                         (b'[roles.vizier]', b'[roles.other]'),
+                         (b'via = "vizier"', b'via = "anything"'),
+                         (b'per_coordinator_cap = 2', b'per_coordinator_cap = true')]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.parse(self.source.replace(old, new))
+        with self.assertRaises(ValueError):
+            self.parse(self.source + b'\n[privileged]\nenabled = true\n')
+
+    def test_roles_without_role_words_and_ambiguity(self):
+        value = self.parse(self.source.replace(b'Ops | vizier', b'Ops | command'))
+        self.assertEqual(c.roles_for_title(value, 'Ops | command'), ['vizier'])
+        value['roles']['registrar'] = {'enabled': True, 'title_prefix': 'Ops | command'}
+        self.assertEqual(c.roles_for_title(value, 'Ops | command'), ['vizier', 'registrar'])
+        self.assertEqual(c.roles_for_title(value, 'ordinary'), [])
+        self.assertEqual(c.roles_for_title(value, 'execute task'), ['executor'])
+
+    def test_identity_and_platform(self):
+        with patch.object(platform.sys, 'platform', 'unsupported'), self.assertRaises(ValueError):
+            platform.backend()
+        with patch.object(platform, 'backend', return_value='macos'), patch.object(platform.os, 'getuid', return_value=0):
+            with self.assertRaisesRegex(ValueError, 'run as'):
+                platform.identity(self.user.pw_name)
+        with patch.object(platform.os, 'getuid', return_value=self.user.pw_uid + 50):
+            with self.assertRaises(ValueError):
+                platform.identity(self.user.pw_name)
+
+    def test_durable_sync(self):
+        with patch.object(platform, 'backend', return_value='macos'), patch.object(platform.fcntl, 'fcntl') as full:
+            platform.durable_sync(7)
+            full.assert_called_once_with(7, getattr(platform.fcntl, 'F_FULLFSYNC', 51))
+        with patch.object(platform, 'backend', return_value='linux'), patch.object(platform.os, 'fsync') as sync:
+            platform.durable_sync(7)
+            sync.assert_called_once_with(7)
+
+    def test_loader_fixtures(self):
+        for fixture in json.loads((ROOT / 'tests/fixtures/loader-cases.json').read_text()):
+            value = self.parse()
+            value.update(fixture['changes'])
+            with patch.object(platform, 'account', return_value=self.user):
+                if fixture['valid']:
+                    self.assertEqual(c.validate_normalized(value, self.source), value)
+                else:
+                    with self.assertRaises(ValueError):
+                        c.validate_normalized(value, self.source)
+
+
+if __name__ == '__main__':
+    unittest.main()
