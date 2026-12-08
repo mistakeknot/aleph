@@ -21,6 +21,21 @@ set -euo pipefail
 }
 export TZ=UTC
 
+if [[ -n "${CI_BASE_SHA:-}${CI_HEAD_SHA:-}${CI_MERGE_SHA:-}" ]]; then
+  [[ "${CI_MERGE_SHA:-}" == "$CI_SOURCE_SHA" && "${CI_RECIPE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
+    echo 'fork hunk budget requires admitted PR and recipe revisions' >&2
+    exit 2
+  }
+  budget_script="$(mktemp --suffix=.mjs)"
+  git --no-replace-objects show "$CI_RECIPE_SHA:scripts/check-fork-hunk-budget.mjs" > "$budget_script"
+  budget_args=("${CI_BASE_SHA:?missing PR base}" "${CI_HEAD_SHA:?missing PR head}")
+  if [[ -n "${CI_FORK_HUNK_BEADS_FILE:-}" ]]; then
+    budget_args+=("${CI_PR_NUMBER:?missing PR number for bead evidence}" "$CI_FORK_HUNK_BEADS_FILE")
+  fi
+  node "$budget_script" "${budget_args[@]}"
+fi
+node --test scripts/fork-hunk-budget.test.mjs
+
 # Reuse the repository's checksum-verified pnpm installer and committed pin.
 pnpm_path_file="$(mktemp)"
 pnpm_env_file="$(mktemp)"
