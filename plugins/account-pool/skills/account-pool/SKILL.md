@@ -8,6 +8,14 @@ description: "Configure or diagnose Account Pooler accounts, authentication, quo
 Use `bb pool` for this plugin's accounts and routes. Inspect current state with
 `bb pool status --json` and `bb pool account list --json` before changing routing.
 Use `bb pool burn --json` to see the share of the weekly pooled quota used in the last hour.
+
+The Settings page and both JSON reports show read-only Google subscription quota
+when the primary host has the existing `acp-agy` provider configured. The
+`antigravity` report uses the same native CLI observations as Provider usage.
+Each bucket reports its remaining percent, reset, sample age, and measured
+percentage points per hour. The rate is null before comparable samples or
+when the reading is stale. This does not add a Google routing account.
+
 Use `bb pool --help` for available commands.
 
 Use `bb pool exec -- codex ...` or `bb pool exec -- claude ...` when a tool

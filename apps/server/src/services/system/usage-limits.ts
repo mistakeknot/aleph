@@ -14,21 +14,30 @@ import {
 } from "../hosts/primary-host.js";
 import { listSystemProviderInfos } from "./execution-options.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
+import { createAntigravityBurnTracker } from "./antigravity-burn.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
 type UsageResult = HostDaemonOnlineRpcResult<"provider.usage">;
-const usageCaches = new WeakMap<object, AsyncTtlMemo<string, UsageResult>>();
+type BurnTracker = ReturnType<typeof createAntigravityBurnTracker>;
+const usageCaches = new WeakMap<
+  object,
+  {
+    memo: AsyncTtlMemo<string, UsageResult>;
+    trackers: Map<string, BurnTracker>;
+  }
+>();
 
 function providerUsageCache(deps: AppDeps) {
   let cache = usageCaches.get(deps.db);
   if (!cache) {
-    cache = createAsyncTtlMemo<string, UsageResult>({
+    const memo = createAsyncTtlMemo<string, UsageResult>({
       maxEntries: 1_024,
       ttlMs: (result) =>
         result.supported && result.usage.status === "error" ? 0 : 10_000,
     });
+    const trackers = new Map<string, BurnTracker>();
+    cache = { memo, trackers };
     usageCaches.set(deps.db, cache);
-    const hostCache = cache;
     deps.hub.onChangedMessage((message) => {
       if (
         message.entity === "host" &&
@@ -37,7 +46,11 @@ function providerUsageCache(deps: AppDeps) {
             change === "host-connected" || change === "host-disconnected",
         )
       ) {
-        hostCache.invalidateWhere((key) => key.startsWith(`${message.id} `));
+        const belongsToHost = (key: string) => key.startsWith(`${message.id} `);
+        memo.invalidateWhere(belongsToHost);
+        for (const key of trackers.keys()) {
+          if (belongsToHost(key)) trackers.delete(key);
+        }
       }
     });
   }
@@ -62,18 +75,49 @@ export async function getProviderUsageLimits(
       const bridgeLaunch = resolveBridgeLaunchForProviderId(deps, provider.id);
       if (bridgeLaunch === null) return null;
       try {
-        const result = await providerUsageCache(deps).run(
-          `${hostId} ${provider.id} ${deps.providerRegistry.getRegistrationRevision()} ${JSON.stringify(bridgeLaunch)}`,
-          () =>
-            callHostRetryableOnlineRpc(deps, {
-              hostId,
-              timeoutMs: COMMAND_TIMEOUT_MS,
-              command: {
-                type: "provider.usage",
-                providerId: provider.id,
-                bridgeLaunch,
-              },
-            }),
+        const { memo, trackers } = providerUsageCache(deps);
+        const key = `${hostId} ${provider.id} ${deps.providerRegistry.getRegistrationRevision()} ${JSON.stringify(bridgeLaunch)}`;
+        const result = await memo.run(
+          key,
+          async () => {
+            const track = trackers.get(key) ?? createAntigravityBurnTracker();
+            if (provider.pluginId === "provider-acp" && !trackers.has(key)) {
+              if (trackers.size >= 1_024) {
+                const oldest = trackers.keys().next();
+                if (!oldest.done) trackers.delete(oldest.value);
+              }
+              trackers.set(key, track);
+            }
+            try {
+              const current = await callHostRetryableOnlineRpc(deps, {
+                hostId,
+                timeoutMs: COMMAND_TIMEOUT_MS,
+                command: {
+                  type: "provider.usage",
+                  providerId: provider.id,
+                  bridgeLaunch,
+                },
+              });
+              if (
+                trackers.get(key) === track &&
+                current.supported &&
+                current.usage.status === "ok" &&
+                current.usage.windows.some(
+                  (window) => window.antigravityBucketId !== undefined,
+                )
+              ) {
+                return {
+                  supported: true,
+                  usage: track(current.usage, Date.now()),
+                };
+              }
+              if (trackers.get(key) === track) trackers.delete(key);
+              return current;
+            } catch (error) {
+              if (trackers.get(key) === track) trackers.delete(key);
+              throw error;
+            }
+          },
           { refresh: query.refresh === "true" },
         );
         return result.supported ? [provider.id, result.usage] : null;

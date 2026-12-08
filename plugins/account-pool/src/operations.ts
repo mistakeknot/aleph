@@ -4,6 +4,7 @@ import type {
   AccountAddInput,
   AccountSecret,
   AccountSummary,
+  AntigravityQuota,
   HubTokenSummary,
   LoginTarget,
   PoolBurn,
@@ -97,6 +98,9 @@ export class PoolOperations {
     > = async () => null,
     private readonly affinity?: PoolAffinityStore,
     private readonly samples?: QuotaSampleStore,
+    private readonly readAntigravity?: () => Promise<
+      AntigravityQuota | undefined
+    >,
   ) {}
 
   async add(input: AccountAddInput): Promise<Account> {
@@ -337,6 +341,26 @@ export class PoolOperations {
       routing: { claude, codex },
       parent: await this.parentStatus(),
     };
+  }
+
+  async statusWithUsage(): Promise<PoolStatus> {
+    const [status, antigravity] = await Promise.all([
+      this.status(),
+      this.antigravityQuota(),
+    ]);
+    return antigravity === undefined ? status : { ...status, antigravity };
+  }
+
+  async burnWithUsage(): Promise<PoolBurn> {
+    const [burn, antigravity] = await Promise.all([
+      this.burn(),
+      this.antigravityQuota(),
+    ]);
+    return antigravity === undefined ? burn : { ...burn, antigravity };
+  }
+
+  async antigravityQuota(): Promise<AntigravityQuota | undefined> {
+    return this.readAntigravity?.();
   }
 
   async burn(): Promise<PoolBurn> {

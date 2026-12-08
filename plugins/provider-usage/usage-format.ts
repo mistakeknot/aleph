@@ -54,6 +54,12 @@ export function formatUsageDuration(ms: number): string {
   return hours % 24 === 0 ? `${days}d` : `${days}d ${hours % 24}h`;
 }
 
+export function describeMeasuredUsageBurn(rate: number | null): string {
+  return rate === null
+    ? "Burn rate unavailable"
+    : `${formatUsageBurnRate(rate)} percentage points/hour`;
+}
+
 export function formatUsageBurnRate(percentPerHour: number): string {
   if (percentPerHour <= 0) return "0";
   if (percentPerHour < 0.05) return "<0.1";

@@ -286,12 +286,33 @@ const providerBurnSchema = z
   })
   .strict();
 
+export const ANTIGRAVITY_STALE_AFTER_MS = 60_000;
+
+export const antigravityQuotaSchema = z.strictObject({
+  profileLabel: z.string().min(1),
+  buckets: z.array(
+    z.strictObject({
+      id: z.string().min(1),
+      label: z.string().min(1),
+      remainingPercent: z.number().min(0).max(100),
+      resetsAt: z.iso.datetime().nullable(),
+      observedAt: z.number().int().nonnegative().nullable(),
+      sampleAgeMs: z.number().int().nonnegative().nullable(),
+      stale: z.boolean(),
+      burnRatePercentPerHour: z.number().nonnegative().nullable(),
+    }),
+  ),
+});
+
+export type AntigravityQuota = z.infer<typeof antigravityQuotaSchema>;
+
 export const burnSchema = z
   .object({
     windowMinutes: z.literal(60),
     asOf: z.number().int().nonnegative(),
     claude: providerBurnSchema,
     codex: providerBurnSchema,
+    antigravity: antigravityQuotaSchema.optional(),
   })
   .strict();
 
@@ -329,6 +350,7 @@ export const statusSchema = z
     accepting: z.boolean(),
     hosts: z.array(hubTokenSummarySchema),
     accounts: z.array(accountSummarySchema),
+    antigravity: antigravityQuotaSchema.optional(),
     routing: z.object({ claude: z.boolean(), codex: z.boolean() }).strict(),
     activeAccountIds: z
       .object({
