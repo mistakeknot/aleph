@@ -10,8 +10,9 @@ import {
   writeFile,
   stat,
   rename,
+  rmdir,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
@@ -44,12 +45,7 @@ const reference = z.strictObject({
     .refine(safeReferenceName),
 });
 type Value =
-  | null
-  | boolean
-  | number
-  | string
-  | { [key: string]: Value }
-  | Value[];
+  null | boolean | number | string | { [key: string]: Value } | Value[];
 const value: z.ZodType<Value> = z.lazy(() =>
   z.union([
     z.null(),
@@ -61,6 +57,17 @@ const value: z.ZodType<Value> = z.lazy(() =>
   ]),
 );
 const settings = z.record(z.string(), value);
+function validSkillDirectory(p: string): boolean {
+  return (
+    p.length > 0 &&
+    !isAbsolute(p) &&
+    !p.includes("\0") &&
+    !p
+      .split(/[\\/]/u)
+      .some((part) => part === ".." || part === "." || part === "")
+  );
+}
+const nativeDirectory = z.string().min(1).refine(validSkillDirectory);
 const source = z.union([
   z.strictObject({ builtin: name }),
   z.strictObject({ path: z.string().min(1) }),
@@ -95,6 +102,7 @@ export const rigSchema = z.strictObject({
       id: name,
       source,
       targets: z.array(z.enum(["bb", ...nativeAgentNames, "agents"])).min(1),
+      directory: nativeDirectory.optional(),
     }),
   ),
   agents: z.strictObject({ claude: agent, codex: agent }),
@@ -168,7 +176,7 @@ export function parseRig(input: unknown): Rig {
   const parsed = rigSchema.safeParse(input);
   if (!parsed.success) {
     const fields = new Set(
-      "apiVersion kind metadata name compatibility extensionPoints plugins skills agents accountPool id source version enabled settings requires targets claude codex hooks accounts provider credential config builtin path git ref subdir npm secretRef".split(
+      "apiVersion kind metadata name compatibility extensionPoints plugins skills agents accountPool id source version enabled settings requires targets directory claude codex hooks accounts provider credential config builtin path git ref subdir npm secretRef".split(
         " ",
       ),
     );
@@ -499,6 +507,12 @@ export async function exportRig(
       }
     }
     const skills: Rig["skills"] = [];
+    const unmanaged: {
+      path: string;
+      target: (typeof nativeAgentNames)[number] | "bb" | "agents";
+      skillPath: string;
+      digest: string;
+    }[] = [];
     for (const [target, root] of [
       ["bb", join(install.dataDir, "skills")],
       ["claude", join(install.agentHome, ".claude/skills")],
@@ -512,7 +526,9 @@ export async function exportRig(
           await realpath(join(root, id)),
         );
         let saved = managed.skills.find(
-          (s) => s.id === id && s.targets.includes(target),
+          (s) =>
+            (s.directories?.[target] ?? s.id) === id &&
+            s.targets.includes(target),
         );
         if (saved && (await treeDigest(join(root, id))) !== saved.digest)
           saved = undefined;
@@ -522,15 +538,35 @@ export async function exportRig(
               id: saved.id,
               source: saved.source,
               targets: [target],
+              ...(saved.directory === undefined
+                ? {}
+                : { directory: saved.directory }),
             });
           else skills.find((s) => s.id === saved.id)?.targets.push(target);
         } else
-          skills.push({
-            id: `${target}.${id.replaceAll("/", ".")}`,
-            source: { path: skillPath },
-            targets: [target],
+          unmanaged.push({
+            path: id,
+            target,
+            skillPath,
+            digest: await treeDigest(join(root, id)),
           });
       }
+    }
+    const groups = new Map<string, (typeof unmanaged)[number][]>();
+    for (const entry of unmanaged) {
+      const key = `${entry.path}\0${entry.digest}`;
+      groups.set(key, [...(groups.get(key) ?? []), entry]);
+    }
+    for (const group of groups.values()) {
+      const first = group[0];
+      if (!first) continue;
+      const targets = group.map((g) => g.target).sort();
+      skills.push({
+        id: nativeSkillId(targets, first.path),
+        source: { path: first.skillPath },
+        targets,
+        directory: first.path,
+      });
     }
     let rig = parseRig(
       sanitize(
@@ -570,6 +606,14 @@ function canonical(v: Value): string {
       .join(",")}}`;
   return JSON.stringify(v);
 }
+function withDesiredDirectory(
+  actual: Rig["skills"][number],
+  desired: Rig["skills"][number] | undefined,
+): Rig["skills"][number] {
+  if (desired?.directory !== undefined) return actual;
+  const { directory: _directory, ...rest } = actual;
+  return rest;
+}
 function compare(a: Rig, b: Rig): Change[] {
   const changes: Change[] = [];
   for (const section of [
@@ -579,6 +623,18 @@ function compare(a: Rig, b: Rig): Change[] {
     "accountPool",
   ] as const) {
     const entries = (rig: Rig): Record<string, Value> => {
+      if (section === "skills")
+        return Object.fromEntries(
+          rig.skills.map((e) => [
+            e.id,
+            rig === a
+              ? withDesiredDirectory(
+                  e,
+                  b.skills.find((d) => d.id === e.id),
+                )
+              : e,
+          ]),
+        );
       const v = rig[section];
       return Array.isArray(v) ? Object.fromEntries(v.map((e) => [e.id, e])) : v;
     };
@@ -782,6 +838,13 @@ export async function applyRig(
       ),
   );
   const managed = await readManaged(target);
+  const directoryPlan = await planSkillDirectories(
+    rig,
+    current,
+    managed,
+    install,
+    target,
+  );
   const bindings: Record<string, Value> = {};
   const plain = object(omitReferences(rig, bindings) ?? {});
   if (Object.keys(bindings).length)
@@ -926,10 +989,10 @@ export async function applyRig(
           provider === "bb"
             ? join(target, "skills")
             : join(install.agentHome, `.${provider}`, "skills");
-        const name = managed.skills.some((s) => s.id === existing.id)
-          ? existing.id
-          : existing.id.slice(provider.length + 1).replaceAll(".", "/");
-        const destination = join(root, name);
+        const destination = join(
+          root,
+          directoryPlan.get(planKey(existing.id, provider)) ?? existing.id,
+        );
         await confined(target, destination);
         if (await exists(destination)) {
           const retained = join(
@@ -940,6 +1003,17 @@ export async function applyRig(
           await confined(target, retained);
           await mkdir(dirname(retained), { recursive: true });
           await rename(destination, retained);
+          for (
+            let parent = dirname(destination);
+            parent !== root && relative(root, parent) !== "";
+            parent = dirname(parent)
+          ) {
+            try {
+              await rmdir(parent);
+            } catch {
+              break;
+            }
+          }
         }
       }
     }
@@ -948,18 +1022,32 @@ export async function applyRig(
     );
     for (const skill of rig.skills) {
       const existing = current.skills.find((s) => s.id === skill.id);
-      if (existing && canonical(existing) === canonical(skill)) continue;
+      if (
+        existing &&
+        canonical(withDesiredDirectory(existing, skill)) === canonical(skill)
+      )
+        continue;
       const root = await prepareSource(skill.source, {
         rigDir: install.rigDir ?? target,
         destination: join(target, "rig-sources", `${skill.id}-${Date.now()}`),
       });
       managed.skills = managed.skills.filter((s) => s.id !== skill.id);
-      managed.skills.push({ ...skill, digest: await treeDigest(root) });
+      const directories: Record<string, string> = {};
+      for (const provider of skill.targets)
+        directories[provider] =
+          directoryPlan.get(planKey(skill.id, provider)) ?? skill.id;
+      managed.skills.push({
+        ...skill,
+        digest: await treeDigest(root),
+        directories,
+      });
       for (const provider of skill.targets) {
-        const destination =
+        const destination = join(
           provider === "bb"
-            ? join(target, "skills", skill.id)
-            : join(install.agentHome, `.${provider}`, "skills", skill.id);
+            ? join(target, "skills")
+            : join(install.agentHome, `.${provider}`, "skills"),
+          directories[provider] ?? skill.id,
+        );
         await confined(target, destination);
         if (await exists(destination)) {
           const retained = join(
@@ -1068,6 +1156,12 @@ const managedSchema = z.strictObject({
   skills: z.array(
     rigSchema.shape.skills.element.extend({
       digest: z.string().regex(/^[0-9a-f]{64}$/u),
+      directories: z
+        .partialRecord(
+          z.enum(["bb", ...nativeAgentNames, "agents"]),
+          nativeDirectory,
+        )
+        .optional(),
     }),
   ),
 });
@@ -1081,6 +1175,132 @@ async function readManaged(
   );
   if (!parsed.success) throw new Error("Invalid managed source map");
   return parsed.data;
+}
+
+function nativeSkillId(targets: string[], path: string): string {
+  const segments = path.split("/").map((segment) => {
+    let out = "";
+    for (let i = 0; i < segment.length; i++) {
+      const ch = segment.charAt(i);
+      const next = segment.charAt(i + 1);
+      if (ch === ".") out += "_d";
+      else if (ch === "_" && (next === "_" || next === "d" || next === "."))
+        out += "__";
+      else out += ch;
+    }
+    return out;
+  });
+  return `${targets.join("-")}.${segments.join(".")}`;
+}
+function nativeSkillPath(targets: string[], id: string): string | undefined {
+  const prefix = `${targets.join("-")}.`;
+  if (!id.startsWith(prefix)) return undefined;
+  const rest = id.slice(prefix.length);
+  if (!rest) return undefined;
+  const decoded = rest
+    .split(".")
+    .map((segment) =>
+      segment.replace(/__|_d/gu, (m) => (m === "__" ? "_" : ".")),
+    )
+    .join("/");
+  return validSkillDirectory(decoded) ? decoded : undefined;
+}
+function skillsRoot(install: Install, target: string, provider: string) {
+  return provider === "bb"
+    ? join(target, "skills")
+    : join(install.agentHome, `.${provider}`, "skills");
+}
+function planKey(id: string, provider: string): string {
+  return `${id}\0${provider}`;
+}
+function belowRoot(root: string, directory: string): void {
+  const rel = relative(root, resolve(root, directory));
+  if (
+    !validSkillDirectory(directory) ||
+    rel === "" ||
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    isAbsolute(rel)
+  )
+    throw new Error("Invalid skill directory");
+}
+async function planSkillDirectories(
+  rig: Rig,
+  current: Rig,
+  managed: z.infer<typeof managedSchema>,
+  install: Install,
+  target: string,
+): Promise<Map<string, string>> {
+  const plan = new Map<string, string>();
+  const claims = new Map<string, { id: string; parts: string[] }[]>();
+  const claim = (
+    id: string,
+    provider: string,
+    directory: string,
+    exclusive: boolean,
+  ) => {
+    belowRoot(skillsRoot(install, target, provider), directory);
+    plan.set(planKey(id, provider), directory);
+    if (!exclusive) return;
+    const parts = directory.split(/[\\/]/u);
+    const others = claims.get(provider) ?? [];
+    for (const other of others) {
+      const length = Math.min(other.parts.length, parts.length);
+      if (
+        other.id !== id &&
+        other.parts.slice(0, length).join("/") ===
+          parts.slice(0, length).join("/")
+      )
+        throw new Error("Overlapping skill directories");
+    }
+    claims.set(provider, [...others, { id, parts }]);
+  };
+  for (const existing of current.skills) {
+    const desired = rig.skills.find((s) => s.id === existing.id);
+    for (const provider of existing.targets)
+      if (!desired?.targets.includes(provider))
+        claim(
+          existing.id,
+          provider,
+          skillDirectory(
+            existing,
+            provider,
+            managed.skills.find((s) => s.id === existing.id),
+            true,
+          ),
+          false,
+        );
+  }
+  for (const skill of rig.skills) {
+    const previous = managed.skills.find((s) => s.id === skill.id);
+    for (const provider of skill.targets) {
+      const native = nativeSkillPath(skill.targets, skill.id);
+      claim(
+        skill.id,
+        provider,
+        skillDirectory(
+          skill,
+          provider,
+          previous,
+          native !== undefined &&
+            (await exists(join(skillsRoot(install, target, provider), native))),
+        ),
+        true,
+      );
+    }
+  }
+  return plan;
+}
+function skillDirectory(
+  skill: Rig["skills"][number],
+  provider: string,
+  managed: { directories?: Partial<Record<string, string>> } | undefined,
+  nativeExists: boolean,
+): string {
+  const recorded = managed?.directories?.[provider] ?? skill.directory;
+  if (recorded) return recorded;
+  if (managed || !nativeExists || !("path" in skill.source)) return skill.id;
+  return nativeSkillPath(skill.targets, skill.id) ?? skill.id;
 }
 
 async function skillDirectories(

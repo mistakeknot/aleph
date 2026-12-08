@@ -1,4 +1,12 @@
-import { mkdtemp, mkdir, readFile, writeFile, symlink } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  access,
+  writeFile,
+  symlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -491,6 +499,306 @@ it("exports nested global skills as source entries", async () => {
   expect(
     result.rig.skills.some((s) => s.id === "agents.collection.example"),
   ).toBe(true);
+});
+async function nativeSkill(home: string, path: string, body = "Native.") {
+  await mkdir(join(home, ".agents/skills", path), { recursive: true });
+  await writeFile(join(home, ".agents/skills", path, "SKILL.md"), body);
+}
+it("exports dotted and nested native skill paths under distinct reversible ids", async () => {
+  const f = await fixture();
+  await nativeSkill(f.agentHome, "a.b");
+  await nativeSkill(f.agentHome, "a/b");
+  await nativeSkill(f.agentHome, "snake_d");
+  const result = await exportRig({ ...f, rigDir: f.root });
+  const ids = result.rig.skills.map((s) => s.id).sort();
+  expect(new Set(ids).size).toBe(3);
+  expect(ids).toContain("agents.a.b");
+  expect(ids.filter((id) => id.startsWith("agents.a"))).toHaveLength(2);
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  expect((await diffRig(result.rig, install)).changes).toEqual([]);
+});
+it("removes the exact native path when a dotted skill leaves the rig", async () => {
+  const f = await fixture();
+  await nativeSkill(f.agentHome, "a.b", "Dotted.");
+  await nativeSkill(f.agentHome, "a/b", "Nested.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const exported = (await exportRig(install)).rig;
+  const dotted = exported.skills.find((s) => s.id !== "agents.a.b");
+  const nested = exported.skills.find((s) => s.id === "agents.a.b");
+  expect(dotted && nested).toBeTruthy();
+  const kept = parseRig({ ...exported, skills: [nested] });
+  await applyRig(kept, install);
+  const skills = join(f.agentHome, ".agents/skills");
+  const present = async (path: string) =>
+    readFile(join(skills, path, "SKILL.md"), "utf8").then(
+      (body) => body,
+      () => undefined,
+    );
+  expect(await present("a/b")).toBe("Nested.");
+  expect(await present("a.b")).toBeUndefined();
+});
+it("writes edited native skills back to their native directory", async () => {
+  const f = await fixture();
+  await nativeSkill(f.agentHome, "a.b", "Old.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const exported = (await exportRig(install)).rig;
+  const entry = exported.skills[0];
+  await mkdir(join(f.root, "replacement"));
+  await writeFile(join(f.root, "replacement/SKILL.md"), "New.");
+  const edited = parseRig({
+    ...exported,
+    skills: [{ ...entry, source: { path: "replacement" } }],
+  });
+  await applyRig(edited, install);
+  const skills = join(f.agentHome, ".agents/skills");
+  expect(await readFile(join(skills, "a.b/SKILL.md"), "utf8")).toBe("New.");
+  expect(await readdir(skills)).toEqual(["a.b"]);
+  expect((await diffRig(edited, install)).changes).toEqual([]);
+  const again = (await exportRig(install)).rig;
+  expect(again.skills.map((s) => s.id)).toEqual([entry?.id]);
+  await applyRig(parseRig({ ...exported, skills: [] }), install);
+  expect(await readdir(skills)).toEqual([]);
+});
+it("keeps one managed entry with every target for a multi-target skill", async () => {
+  const f = await fixture();
+  await mkdir(join(f.root, "shared"));
+  await writeFile(join(f.root, "shared/SKILL.md"), "Shared.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const rig = parseRig({
+    ...document(),
+    skills: [
+      {
+        id: "shared",
+        source: { path: "shared" },
+        targets: ["claude", "agents"],
+      },
+    ],
+  });
+  await applyRig(rig, install);
+  const exported = (await exportRig(install)).rig;
+  expect(exported.skills).toEqual([
+    { id: "shared", source: { path: "shared" }, targets: ["agents", "claude"] },
+  ]);
+});
+async function nativeSkillIn(
+  home: string,
+  provider: string,
+  path: string,
+  body: string,
+) {
+  await mkdir(join(home, provider, "skills", path), { recursive: true });
+  await writeFile(join(home, provider, "skills", path, "SKILL.md"), body);
+}
+it("groups an unmanaged skill with identical content across targets and keeps differing content apart", async () => {
+  const f = await fixture();
+  await nativeSkillIn(f.agentHome, ".claude", "same.one", "Same.");
+  await nativeSkillIn(f.agentHome, ".agents", "same.one", "Same.");
+  await nativeSkillIn(f.agentHome, ".claude", "differs", "Claude copy.");
+  await nativeSkillIn(f.agentHome, ".agents", "differs", "Agents copy.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const exported = (await exportRig(install)).rig;
+  const same = exported.skills.filter((s) => s.id.includes("same"));
+  expect(same).toHaveLength(1);
+  expect(same[0]?.targets).toEqual(["agents", "claude"]);
+  const differs = exported.skills.filter((s) => s.id.includes("differs"));
+  expect(differs.map((s) => s.targets).sort()).toEqual([
+    ["agents"],
+    ["claude"],
+  ]);
+  expect((await diffRig(exported, install)).changes).toEqual([]);
+  await applyRig(parseRig({ ...exported, skills: [differs[0]] }), install);
+  expect(
+    await readFile(
+      join(f.agentHome, ".claude/skills/same.one/SKILL.md"),
+      "utf8",
+    ).catch(() => "gone"),
+  ).toBe("gone");
+  expect(
+    await readFile(
+      join(f.agentHome, ".agents/skills/same.one/SKILL.md"),
+      "utf8",
+    ).catch(() => "gone"),
+  ).toBe("gone");
+});
+it("drops one target of a grouped native skill without touching the other", async () => {
+  const f = await fixture();
+  await nativeSkillIn(f.agentHome, ".claude", "same.one", "Same.");
+  await nativeSkillIn(f.agentHome, ".agents", "same.one", "Same.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const entry = (await exportRig(install)).rig.skills[0];
+  await applyRig(
+    parseRig({
+      ...document(),
+      skills: [{ ...entry, targets: ["claude"] }],
+    }),
+    install,
+  );
+  const body = (home: string) =>
+    readFile(join(f.agentHome, home, "skills/same.one/SKILL.md"), "utf8").catch(
+      () => "gone",
+    );
+  expect(await body(".claude")).toBe("Same.");
+  expect(await body(".agents")).toBe("gone");
+});
+it("keeps hand-written ids and legacy managed state at the id directory", async () => {
+  const f = await fixture();
+  await mkdir(join(f.root, "hand"));
+  await writeFile(join(f.root, "hand/SKILL.md"), "Hand.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const rig = parseRig({
+    ...document(),
+    skills: [
+      {
+        id: "claude.hand",
+        source: { path: "hand" },
+        targets: ["claude", "agents"],
+      },
+      { id: "claude.solo", source: { path: "hand" }, targets: ["claude"] },
+    ],
+  });
+  await applyRig(rig, install);
+  const claude = join(f.agentHome, ".claude/skills");
+  expect(await readdir(claude)).toEqual(["claude.hand", "claude.solo"]);
+  const file = join(f.dataDir, "rig-managed.json");
+  const legacy = JSON.parse(await readFile(file, "utf8"));
+  for (const skill of legacy.skills) delete skill.directories;
+  await writeFile(file, JSON.stringify(legacy));
+  expect((await diffRig(rig, install)).changes).toEqual([]);
+  await applyRig(parseRig({ ...document(), skills: [] }), install);
+  expect(await readdir(claude)).toEqual([]);
+});
+it("applies exported unmanaged skills to an empty target at their native directories", async () => {
+  const origin = await fixture();
+  await nativeSkillIn(origin.agentHome, ".claude", "review", "Review.");
+  await nativeSkillIn(origin.agentHome, ".claude", "col/x.y", "Nested.");
+  await nativeSkillIn(origin.agentHome, ".agents", "review", "Review.");
+  const exported = (await exportRig({ ...origin, rigDir: origin.root })).rig;
+  const fresh = await fixture();
+  const install = {
+    ...fresh,
+    rigDir: origin.root,
+    target: fresh.dataDir,
+    dryRun: false,
+  };
+  await applyRig(exported, install);
+  const read = (home: string, path: string) =>
+    readFile(join(fresh.agentHome, home, "skills", path, "SKILL.md"), "utf8");
+  expect(await read(".claude", "review")).toBe("Review.");
+  expect(await read(".agents", "review")).toBe("Review.");
+  expect(await read(".claude", "col/x.y")).toBe("Nested.");
+  expect((await diffRig(exported, install)).changes).toEqual([]);
+  const again = (await exportRig(install)).rig;
+  expect(again.skills.map((s) => s.id)).toEqual(
+    exported.skills.map((s) => s.id),
+  );
+  await applyRig(parseRig({ ...exported, skills: [] }), install);
+  expect(await readdir(join(fresh.agentHome, ".claude/skills"))).toEqual([]);
+  expect(await readdir(join(fresh.agentHome, ".agents/skills"))).toEqual([]);
+});
+it("diffs cleanly against manifests exported before native directories were explicit", async () => {
+  const f = await fixture();
+  await nativeSkillIn(f.agentHome, ".claude", "review", "Review.");
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const exported = (await exportRig(install)).rig;
+  const old = parseRig({
+    ...exported,
+    skills: exported.skills.map(({ directory: _directory, ...rest }) => rest),
+  });
+  expect((await diffRig(old, install)).changes).toEqual([]);
+});
+it("rejects native skill directories that escape the skill root", () => {
+  for (const directory of ["../x", "/abs", "a//b", "a/../b", ""])
+    expect(() =>
+      parseRig({
+        ...document(),
+        skills: [
+          {
+            id: "claude.x",
+            source: { path: "x" },
+            targets: ["claude"],
+            directory,
+          },
+        ],
+      }),
+    ).toThrow();
+});
+const exists = (path: string) =>
+  access(path).then(
+    () => true,
+    () => false,
+  );
+async function handSkills(
+  f: Awaited<ReturnType<typeof fixture>>,
+  entries: { id: string; directory?: string; targets?: string[] }[],
+) {
+  await mkdir(join(f.root, "hand"), { recursive: true });
+  await writeFile(join(f.root, "hand/SKILL.md"), "Hand.");
+  return parseRig({
+    ...document(),
+    skills: entries.map((e) => ({
+      source: { path: "hand" },
+      targets: ["claude"],
+      ...e,
+    })),
+  });
+}
+const skillRootEntries = (f: Awaited<ReturnType<typeof fixture>>) =>
+  readdir(join(f.agentHome, ".claude/skills")).catch(() => ["<absent>"]);
+it("rejects current-directory components in native skill directories", async () => {
+  const f = await fixture();
+  for (const directory of [".", "./", "a/./b", "./a"])
+    await expect(
+      handSkills(f, [{ id: "claude.x", directory }]),
+    ).rejects.toThrow();
+});
+it("refuses overlapping skill directories before any mutation", async () => {
+  const f = await fixture();
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  for (const pair of [
+    [
+      { id: "claude.a", directory: "a" },
+      { id: "claude.b", directory: "a/b" },
+    ],
+    [
+      { id: "claude.a", directory: "a" },
+      { id: "claude.c", directory: "a" },
+    ],
+  ]) {
+    await expect(
+      applyRig(await handSkills(f, pair), install),
+    ).rejects.toThrow();
+    expect(await skillRootEntries(f)).toEqual(["<absent>"]);
+    expect(await exists(join(f.dataDir, "rig-managed.json"))).toBe(false);
+  }
+  const siblings = await handSkills(f, [
+    { id: "claude.a", directory: "a" },
+    { id: "claude.ab", directory: "ab" },
+  ]);
+  await applyRig(siblings, install);
+  expect(await skillRootEntries(f)).toEqual(["a", "ab"]);
+});
+it("refuses a recorded managed directory that names the skills root", async () => {
+  const f = await fixture();
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const rig = await handSkills(f, [{ id: "keep" }]);
+  await applyRig(rig, install);
+  const file = join(f.dataDir, "rig-managed.json");
+  const state = JSON.parse(await readFile(file, "utf8"));
+  state.skills[0].directories = { claude: "." };
+  await writeFile(file, JSON.stringify(state));
+  await expect(
+    applyRig(parseRig({ ...document(), skills: [] }), install),
+  ).rejects.toThrow();
+  expect(await skillRootEntries(f)).toEqual(["keep"]);
+});
+it("never resolves a decoded legacy id to the skills root", async () => {
+  const f = await fixture();
+  const install = { ...f, rigDir: f.root, target: f.dataDir, dryRun: false };
+  const rig = await handSkills(f, [{ id: "claude._d" }, { id: "claude._d_d" }]);
+  await applyRig(rig, install);
+  expect(await skillRootEntries(f)).toEqual(["claude._d", "claude._d_d"]);
+  await applyRig(parseRig({ ...document(), skills: [] }), install);
+  expect(await skillRootEntries(f)).toEqual([]);
 });
 it("does not let a secret binding hide unrelated native plugin drift", async () => {
   const f = await fixture();

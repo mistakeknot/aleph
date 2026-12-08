@@ -213,6 +213,10 @@
               "type": "string",
               "enum": ["bb", "claude", "codex", "agents"]
             }
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": ["id", "source", "targets"],
