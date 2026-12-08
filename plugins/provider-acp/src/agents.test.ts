@@ -245,6 +245,27 @@ describe("custom agents that report usage", () => {
     ).toBe(true);
   });
 
+  it.each([
+    { command: "agy", expected: true },
+    { command: "agy-wrapper", dialect: "antigravity", expected: true },
+    { id: "agy", command: "agy-wrapper", expected: true },
+    { command: "agy-wrapper", expected: false },
+    { command: "agy", providerUsage: false, expected: false },
+  ])(
+    "advertises Antigravity usage for $command when enabled ($expected)",
+    ({ expected, ...entry }) => {
+      const agent = parse({
+        id: "google-subscription",
+        displayName: "Antigravity",
+        ...entry,
+      });
+      expect(
+        acpProviderDeclaration(customAcpAgentDefinition(agent)).maintenance
+          ?.usage,
+      ).toBe(expected);
+    },
+  );
+
   it("stays out of the usage surface by default", () => {
     const agent = parse({
       id: "amp-plain",

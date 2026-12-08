@@ -16,7 +16,12 @@ function account(id: string, providerId = "codex"): UsageProvider {
     id,
     providerId,
     accountLabel: `${id}@example.com`,
-    displayName: providerId === "codex" ? "Codex" : "Claude Code",
+    displayName:
+      providerId === "acp-antigravity"
+        ? "Antigravity"
+        : providerId === "codex"
+          ? "Codex"
+          : "Claude Code",
     logoUrl: null,
     icon: null,
     strings: { iconTint: null },
@@ -242,4 +247,23 @@ describe("UsageSettingsContent", () => {
     expect(html).toContain("No usage limits reported for this plan.");
     expect(html).not.toContain("0% used");
   });
+});
+
+it("shows measured Antigravity burn and an explicit unknown rate in Settings", () => {
+  const provider = account("antigravity", "acp-antigravity");
+  expect(provider.usage?.status).toBe("ok");
+  if (provider.usage?.status !== "ok")
+    throw new Error("Expected usage fixture");
+  const [window] = provider.usage.windows;
+  if (!window) throw new Error("Expected quota window fixture");
+  provider.usage.windows = [
+    { ...window, label: "Model quota", burnRatePercentPerHour: 15 },
+    { ...window, label: "Other quota", burnRatePercentPerHour: null },
+  ];
+  const markup = renderContent({
+    machines: [machine("host", [provider])],
+    selectedId: "host",
+  });
+  expect(markup).toContain("15 percentage points/hour");
+  expect(markup).toContain("Burn rate unavailable");
 });

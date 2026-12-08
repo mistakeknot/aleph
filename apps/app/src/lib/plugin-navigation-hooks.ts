@@ -80,6 +80,7 @@ export function useBbNavigate(): BbNavigate {
             projectId,
             threadId,
             isCompact,
+            splitFraction: options.splitFraction,
           });
           return;
         }
@@ -207,6 +208,7 @@ export function useBbNavigate(): BbNavigate {
   );
   return useMemo<BbNavigate & { openThreadPanel: typeof openThreadPanel }>(
     () => ({
+      experimental_supportsThreadSplitFraction: true,
       toThread,
       toProject,
       toPluginPanel,

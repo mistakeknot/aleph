@@ -80,6 +80,7 @@ import type { accountPoolRpcContract } from "./src/rpc.js";
 import type { OAuthLoginStart } from "./src/oauth-login.js";
 import type { CodexDeviceLoginStart } from "./src/codex-device-login.js";
 import {
+  ANTIGRAVITY_STALE_AFTER_MS,
   DEFAULT_ACCOUNT_POOL_CONFIG,
   limitWindowSlotSchema,
   modelFamilySchema,
@@ -228,6 +229,97 @@ function resetLabel(timestamp: number | null): string {
   return `resets ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(timestamp)}`;
 }
 const STATUS_CACHE_KEY = "account-pool:status";
+
+function AntigravityQuotaSection({
+  quota,
+  receivedAt,
+  refresh,
+}: {
+  quota: NonNullable<PoolStatus["antigravity"]>;
+  receivedAt: number;
+  refresh: () => void;
+}) {
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(performance.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <section
+      aria-label="Google subscription quota"
+      className="space-y-3 rounded-lg border border-border px-4 py-3"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-foreground">
+            Google subscription quota
+          </h2>
+          <p className="text-xs text-muted-foreground">{quota.profileLabel}</p>
+        </div>
+        <Button size="sm" variant="outline" onClick={refresh}>
+          Refresh quota
+        </Button>
+      </div>
+      {quota.buckets.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          Quota reading unavailable
+        </p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {quota.buckets.map((bucket) => {
+            const age =
+              bucket.sampleAgeMs === null
+                ? null
+                : bucket.sampleAgeMs + Math.max(0, now - receivedAt);
+            const stale =
+              bucket.stale ||
+              (age !== null && age > ANTIGRAVITY_STALE_AFTER_MS) ||
+              (age !== null &&
+                bucket.observedAt !== null &&
+                bucket.resetsAt !== null &&
+                Date.parse(bucket.resetsAt) <= bucket.observedAt + age);
+            const rate = stale ? null : bucket.burnRatePercentPerHour;
+            return (
+              <li key={bucket.id} className="space-y-1 py-2 text-xs">
+                <div className="flex flex-wrap justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    {bucket.label}
+                  </span>
+                  <span className="tabular-nums">
+                    {Number(bucket.remainingPercent.toFixed(1))}% remaining
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+                  {bucket.resetsAt === null ? (
+                    <span>Reset unknown</span>
+                  ) : (
+                    <span>
+                      Resets{" "}
+                      <time dateTime={bucket.resetsAt}>
+                        {new Date(bucket.resetsAt).toLocaleString()}
+                      </time>
+                    </span>
+                  )}
+                  <span>
+                    {age === null
+                      ? "Sample age unknown"
+                      : `Sampled ${Math.floor(age / 1_000)}s ago`}
+                  </span>
+                  {stale ? <span>Stale reading</span> : null}
+                  <span>
+                    {rate === null
+                      ? "Burn rate unknown"
+                      : `${Number(rate.toFixed(1))} percentage points/hour`}
+                  </span>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 function readCachedStatus(): PoolStatus | null {
   try {
@@ -985,6 +1077,22 @@ function AccountPoolSettings() {
     setConfig(next);
     setDrafts(configDrafts(next));
   }, []);
+  const [googleQuota, setGoogleQuota] = useState<{
+    reading: NonNullable<PoolStatus["antigravity"]>;
+    receivedAt: number;
+  } | null>(null);
+  const refreshGoogleQuota = useCallback(async () => {
+    try {
+      const reading = await rpc.call("antigravity.get", null);
+      if (mounted.current) {
+        setGoogleQuota(
+          reading === null ? null : { reading, receivedAt: performance.now() },
+        );
+      }
+    } catch {
+      if (mounted.current) setGoogleQuota(null);
+    }
+  }, [rpc]);
   const refresh = useCallback(async () => {
     try {
       const next = await rpc.call("status.get", null);
@@ -1008,10 +1116,11 @@ function AccountPoolSettings() {
     mounted.current = true;
     void refresh();
     void refreshConfig();
+    void refreshGoogleQuota();
     return () => {
       mounted.current = false;
     };
-  }, [refresh, refreshConfig]);
+  }, [refresh, refreshConfig, refreshGoogleQuota]);
   useRealtime(ACCOUNT_POOL_ACCOUNTS_CHANGED, () => {
     void refresh();
   });
@@ -1258,6 +1367,13 @@ function AccountPoolSettings() {
   const proxying = parent !== null && parent.mode === "proxy";
   return (
     <div className="w-full space-y-6">
+      {googleQuota === null ? null : (
+        <AntigravityQuotaSection
+          quota={googleQuota.reading}
+          receivedAt={googleQuota.receivedAt}
+          refresh={() => void refreshGoogleQuota()}
+        />
+      )}
       {parent === null ? null : (
         <div className="rounded-lg border border-border px-4 py-3">
           <div className="flex items-start justify-between gap-4">

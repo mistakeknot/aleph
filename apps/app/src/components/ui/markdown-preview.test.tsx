@@ -665,6 +665,25 @@ describe("MarkdownPreview", () => {
     expect(container.querySelector("video")).toBe(video);
   });
 
+  it("keeps settled Markdown mounted when a streamed code span adds angle brackets", () => {
+    const content = "Use `Array`.\n\nA paragraph in progress.";
+    const { rerender } = render(
+      <MarkdownPreview allowHtml incrementalBlocks content={content} />,
+    );
+    const settledCode = screen.getByText("Array", { selector: "code" });
+
+    rerender(
+      <MarkdownPreview
+        allowHtml
+        incrementalBlocks
+        content={`${content}\n\nNow use \`Array<T>\`.`}
+      />,
+    );
+
+    expect(screen.getByText("Array<T>", { selector: "code" })).toBeDefined();
+    expect(screen.getByText("Array", { selector: "code" })).toBe(settledCode);
+  });
+
   it("keeps video HTML disabled when not opted in and suppresses media in text-only previews", () => {
     const content =
       '<video src="https://example.com/clip.mp4" title="Demo"></video>';

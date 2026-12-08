@@ -2,6 +2,14 @@
 
 import "@bb/shared-ui/icon-extended";
 import { createRequire } from "node:module";
+import { afterEach, beforeEach } from "vitest";
+import {
+  holdLazyImports,
+  installLazyImportTracking,
+  releaseLazyImports,
+  settleLazyModulesBeforeWaiting,
+  unsettledLazyImports,
+} from "./lazy-modules";
 
 const require = createRequire(import.meta.url);
 const requireFromReactTestingLibrary = createRequire(
@@ -14,6 +22,23 @@ const {
 } = requireFromReactTestingLibrary("@testing-library/dom");
 
 configure({ asyncUtilTimeout: 5000 });
+
+installLazyImportTracking();
+
+beforeEach(async (context) => {
+  await settleLazyModulesBeforeWaiting();
+  holdLazyImports();
+  context.onTestFailed(({ task }) => {
+    const unsettled = unsettledLazyImports();
+    const [error] = task.result?.errors ?? [];
+    if (unsettled.length === 0 || error === undefined) return;
+    error.message += `\n\nLazy imports had not settled when this test failed: ${unsettled.join(", ")}. In app tests a lazy import resolves when the test awaits settleLazyModules() from @/test/lazy-modules or a Testing Library findBy/waitFor; synchronous assertions after the render or interaction that starts it see the loading state.`;
+  });
+});
+
+afterEach(() => {
+  releaseLazyImports();
+});
 
 if (typeof globalThis.navigator === "undefined") {
   Object.defineProperty(globalThis, "navigator", {

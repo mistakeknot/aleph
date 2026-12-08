@@ -7,11 +7,12 @@ import {
   screen,
 } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ExperimentalSidebarNavigationProps,
   PluginAppBuilder,
+  PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { collectPluginAppRegistrations } from "@get-bb/plugin-sdk/internal/plugin-app-collector";
 import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
@@ -37,6 +38,7 @@ import {
   type SplitLayout,
 } from "@/lib/split-layout";
 import { registerNavigationPlugin } from "@/test/fixtures/navigation-plugin";
+import { PluginPanelView } from "@/views/PluginPanelView";
 import {
   SidebarNavigationProviderMount,
   SidebarNavigationRegion,
@@ -114,7 +116,11 @@ function registerDocsPanel() {
           title: "Docs",
           icon: "BookOpen",
           path: "docs",
-          component: () => null,
+          component: ({ experimental_activationId }: PluginNavPanelProps) => (
+            <output data-testid="panel-activation">
+              {experimental_activationId ?? "passive"}
+            </output>
+          ),
           experimental_useBadge: () => ({ count: 2, label: "2 drafts" }),
         });
       },
@@ -122,7 +128,33 @@ function registerDocsPanel() {
   );
 }
 
-function Harness({ splitEnabled = false }: { splitEnabled?: boolean }) {
+const DOCS_PATH = getPluginPanelRoutePath({ pluginId: "garden", path: "docs" });
+
+function ActivationProbe() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  return (
+    <>
+      <button type="button" onClick={() => void navigate(DOCS_PATH)}>
+        Passive docs route
+      </button>
+      <button type="button" onClick={() => void navigate(THREAD_PATH)}>
+        Leave docs
+      </button>
+      {location.pathname === DOCS_PATH && (
+        <PluginPanelView pluginId="garden" panelPath="docs" subPath="" />
+      )}
+    </>
+  );
+}
+
+function Harness({
+  splitEnabled = false,
+  activationProbe = false,
+}: {
+  splitEnabled?: boolean;
+  activationProbe?: boolean;
+}) {
   const location = useLocation();
   const resolved = useResolvedSidebarNavigation();
   const customize = useSidebarNavigationCustomize();
@@ -138,6 +170,7 @@ function Harness({ splitEnabled = false }: { splitEnabled?: boolean }) {
         <SidebarNavigationProviderMount resolved={resolved} />
       </SidebarNavigationRegion>
       <output data-testid="pathname">{location.pathname}</output>
+      {activationProbe && <ActivationProbe />}
     </SidebarNavigationModelProvider>
   );
 }
@@ -147,6 +180,7 @@ function renderHost(
   options: {
     splitEnabled?: boolean;
     compact?: boolean;
+    activationProbe?: boolean;
     store?: ReturnType<typeof createStore>;
   } = {},
 ) {
@@ -160,7 +194,10 @@ function renderHost(
         >
           <TooltipProvider>
             <SidebarProvider>
-              <Harness splitEnabled={options.splitEnabled} />
+              <Harness
+                splitEnabled={options.splitEnabled}
+                activationProbe={options.activationProbe}
+              />
             </SidebarProvider>
           </TooltipProvider>
         </CompactViewportOverrideProvider>
@@ -198,6 +235,27 @@ afterEach(() => {
 });
 
 describe("sidebar navigation providers", () => {
+  it("advances the panel token on same-route activation and preserves it on remount", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    renderHost("navigation/rail", { activationProbe: true });
+    fireEvent.click(screen.getByRole("button", { name: "Passive docs route" }));
+    expect(screen.getByTestId("panel-activation").textContent).toBe("passive");
+
+    const docs = screen.getByRole("button", { name: "Docs, 2 drafts" });
+    fireEvent.click(docs);
+    expect(screen.getByTestId("panel-activation").textContent).toBe("1");
+    fireEvent.click(docs, { metaKey: true });
+    expect(open).toHaveBeenCalledOnce();
+    expect(screen.getByTestId("panel-activation").textContent).toBe("1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Leave docs" }));
+    expect(screen.queryByTestId("panel-activation")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Passive docs route" }));
+    expect(screen.getByTestId("panel-activation").textContent).toBe("1");
+    fireEvent.click(docs);
+    expect(screen.getByTestId("panel-activation").textContent).toBe("2");
+  });
+
   describe.each(["navigation/rail", "navigation/top-list"])(
     "%s destination activation",
     (layout) => {

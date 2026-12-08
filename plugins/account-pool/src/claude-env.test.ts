@@ -14,6 +14,10 @@ describe("Claude pool environment", () => {
     ["legacy", "2.1.328", false],
     ["restricted", "2.1.326", false],
     ["restricted", "2.1.328", false],
+    ["legacy", "2.1.337", false],
+    ["restricted", "2.1.336", false],
+    ["restricted", "2.1.337", true],
+    ["restricted", "2.1.338", false],
   ] as const)(
     "qualifies %s exact version %s: %s",
     async (profile, version, accepted) => {

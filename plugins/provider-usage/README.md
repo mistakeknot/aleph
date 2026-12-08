@@ -45,6 +45,13 @@ Console account or API key is configured on the selected machine. Its five-hour,
 windows come from Go's usage API. Other providers used through OpenCode and Zen
 pay-as-you-go spending are not included.
 
+Antigravity reports subscription quota through its host's signed-in `agy` CLI.
+Its burn rate compares consecutive readings of the same quota bucket and reset
+window, in percentage points per hour. The server keeps the previous reading
+in memory. An unknown rate means a comparison is unavailable, for example after
+a restart, a quota reset, or a failed collection. Antigravity rates do not
+produce an exhaustion forecast.
+
 Known provider-issued account identities are deduplicated within the selected
 location. Unknown identities are never merged by email. Structured plan and quota
 window metadata give both displays consistent labels.

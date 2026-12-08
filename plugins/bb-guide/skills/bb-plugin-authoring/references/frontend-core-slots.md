@@ -94,6 +94,7 @@ Slot props contracts (versioned, additive-only):
   `useBbNavigate().toPluginPanel(path, { subPath, replace? })`, passing
   unencoded segments (bb encodes them) — browser back/forward then walks
   panel-internal history (prefer this over hash routing).
+  The panel body receives `experimental_activationId?: number`, a counter that starts absent and advances on explicit activation, even on the same route.
   Registration:
   `{ id, title, icon, path, component, experimental_useBadge?, experimental_usePageTitle?, headerContent?, experimental_sidebar?, experimental_headerTitle?, experimental_hideFromNavigation? }`.
   The host renders your compact plugin icon + `title` into the shared app
@@ -173,6 +174,7 @@ Slot props contracts (versioned, additive-only):
   focuses an existing instance; different params open siblings. `useVisible`
   controls the fixed destination or action launcher, and never closes opened
   action instances. `tooltip` defaults to title; layout is padded or flush.
+  Navigation-page tab props include `experimental_activationId?: number`, which the host currently supplies only to the navigation panel body.
   Open tabs with the [panel controller](frontend-hooks-and-ui.md#panel-controller).
   See [Tab API migration](frontend-registration.md#tab-api-migration).
 - `experimental_newThreadPanelAction` → the root New thread counterpart to

@@ -438,6 +438,19 @@ describe("bb settings commands", () => {
       codex: { status: "unauthenticated" },
       "claude-code": { status: "unauthenticated" },
       "acp-cursor": { status: "unauthenticated" },
+      "acp-antigravity": {
+        status: "ok",
+        accountEmail: null,
+        planLabel: null,
+        windows: [
+          {
+            label: "Model quota",
+            usedPercent: 50,
+            resetsAt: null,
+            burnRatePercentPerHour: 15,
+          },
+        ],
+      },
     }));
     stubServerApi({
       "v1.hosts.$get": vi.fn(async () => [
@@ -459,6 +472,11 @@ describe("bb settings commands", () => {
       register,
     );
 
+    expect(
+      collectLogPayloads(vi.mocked(console.log)).map((payload) =>
+        JSON.parse(payload),
+      ),
+    ).toContainEqual(await getUsage.mock.results[0]?.value);
     expect(getUsage).toHaveBeenCalledWith({
       query: { hostId: "host-remote", refresh: "true" },
     });
