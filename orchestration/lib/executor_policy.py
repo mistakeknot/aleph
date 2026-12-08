@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import pwd
 import sys
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -17,8 +18,34 @@ SEAT_MARKER = 'seat'
 POOL_MODES = ('auto', 'required', 'off')
 
 
+class WeeklyRules:
+    """executors.weekly_rules: reserved accounts on reserved weekdays, and a share of each weekly window kept
+    until a weekly deadline, both in the configured timezone."""
+
+    def __init__(self, rules):
+        self.timezone = ZoneInfo(rules['timezone'])
+        self.reserved_accounts = tuple(rules['reserved_accounts'])
+        self.reserved_weekdays = frozenset(rules['reserved_weekdays'])
+        self.keep_share = float(rules['keep_share'])
+        self.keep_until_weekday = rules['keep_until_weekday']
+        self.keep_until_hour = rules['keep_until_hour']
+        suspended = rules.get('keep_suspended_until')
+        self.keep_suspended_until_ms = config.timestamp_ms(suspended, 'weekly_rules.keep_suspended_until') \
+            if suspended is not None else None
+
+
+class WipCap:
+    """executors.wip: the in-progress bead cap per coordinator, with an optional trial lapse."""
+
+    def __init__(self, wip):
+        self.cap = wip['cap']
+        self.trial_s = wip['trial_days'] * 86400 if 'trial_days' in wip else None
+        self.actor_prefixes = tuple(wip['actor_prefixes'])
+
+
 class Policy:
-    def __init__(self, executors):
+    def __init__(self, executors, hub_dir):
+        self.hub_dir = hub_dir
         provider = executors['provider']
         priority = executors['priority']
         self.per_coordinator_cap = executors['per_coordinator_cap']
@@ -28,7 +55,12 @@ class Policy:
         self.neon_enabled = neon.get('enabled') is True
         self.neon_order = neon.get('order', config.NEON_DEFAULT_ORDER)
         self.neon_expires_at = neon.get('expires_at')
-        self.neon_expiry_ms = config.neon_expiry_ms(neon['expires_at']) if 'expires_at' in neon else None
+        self.neon_expiry_ms = config.timestamp_ms(neon['expires_at'], 'neon.expires_at') if 'expires_at' in neon else None
+        self.neon_route_id = neon.get('route_id')
+        rules = executors.get('weekly_rules')
+        self.weekly_rules = WeeklyRules(rules) if rules is not None else None
+        wip = executors.get('wip')
+        self.wip = WipCap(wip) if wip is not None and wip['enabled'] else None
         self.use_account_pool = executors['use_account_pool']
         self.low_headroom_switch = provider['low_headroom_switch']
         self.reserve = provider['reserve']
@@ -123,4 +155,4 @@ def load(path=None):
         _, _, value = store.pair(record['active'])
     if value['source_sha256'] != config.sha(source):
         raise ValueError('%s differs from the active generation; run `orch apply`' % path)
-    return Policy(value['executors'])
+    return Policy(value['executors'], value['tracker']['hub_dir'])

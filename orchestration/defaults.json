@@ -47,7 +47,7 @@
   },
   "tracker": {
     "kind": "beads",
-    "hub_dir": "~/hub",
+    "hub_dir": "~/tracker",
     "prefix": "work"
   },
   "github": {

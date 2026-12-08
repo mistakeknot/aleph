@@ -28,12 +28,12 @@ Rules:
   * Provider headroom = the best usable account, but for Claude never
     above the pooled weekly headroom: 1 - the mean weekly utilization of the usable accounts, minus
     pace_penalty when their combined weekly pace is over 1.0. Per-account pace guards still apply.
-  * Claude card-week rules (times are America/Los_Angeles):
-    a Claude account whose id starts with a prefix listed in EXECUTOR_HEADROOM_RESERVED_ACCOUNTS (comma
-    separated, empty by default) is reserved Monday to Wednesday and counts as not
-    usable then ("reserved-mon-wed"). Until the next Thursday noon, about a third of each Claude
-    account's weekly window is kept: that third is subtracted from the account's headroom and its mean
-    from the pooled headroom. The keep does not apply when the window resets before that noon.
+  * Weekly rules for the pooled provider (executors.weekly_rules; absent means off; weekdays are
+    0 = Monday to 6 = Sunday in weekly_rules.timezone): a Claude account whose id starts with a prefix in
+    reserved_accounts counts as not usable on the reserved_weekdays ("reserved-day"). Until the next
+    keep_until_weekday at keep_until_hour:00, keep_share of each Claude account's weekly window is kept:
+    that share is subtracted from the account's headroom and its mean from the pooled headroom. The keep
+    does not apply when the window resets before that deadline, or before keep_suspended_until.
     This tool gates counts only; which account a thread draws on is chosen by bb. Nothing here changes a
     price, plan or cap. EXECUTOR_HEADROOM_WEEKLY_RULES=off disables both rules; EXECUTOR_HEADROOM_NOW
     (epoch ms) fixes the clock for tests.
@@ -59,16 +59,16 @@ Rules:
     title starts with a reservation title_prefix are never refused by the host ceiling; its
     later executors and all other coordinators are unchanged.
   * Running executors are never stopped; the ladder gates new spawns only.
-  * WIP cap (two-week trial): a spawn that every limit above would
-    allow is refused (binding wip-cap) when the coordinator already has 3 beads in progress in
-    the hub tracker (`bd list --status in_progress`; see the WIP block for how a bead is
-    attributed to a coordinator). The message lists the beads: finish or park one first.
+  * WIP cap (executors.wip; absent or enabled = false means off): a spawn that every limit above
+    would allow is refused (binding wip-cap) when the coordinator already has wip.cap beads in
+    progress in the tracker at tracker.hub_dir (`bd list --status in_progress`; see the WIP block for
+    how a bead is attributed to a coordinator). The message lists the beads: finish or park one first.
     `--bead ID` names the bead the executor will work on; if it is already in progress it is
     not counted as "another". `--wip-override BEAD --wip-reason WHY` (both required) spawns
     past the cap for an urgent fix or owner-requested work and writes a note on BEAD; a failed
-    note refuses the spawn. The cap lapses 14 days after the first enforcement (stamp file
-    wip-trial-start in the state directory); an unreadable stamp keeps the cap on. A bd
-    outage fails open and is recorded in the decision.
+    note refuses the spawn. With wip.trial_days the cap lapses that many days after the first
+    enforcement (stamp file wip-trial-start in the state directory); an unreadable stamp keeps the
+    cap on. A bd outage fails open and is recorded in the decision.
   * Binding limit: every decision names the limit that refused it in `binding`: pool (the
     ladder, the account pool or a priority top rung allows no more), cap (per_coordinator_cap
     is below what the pool allows), cpu-pressure (an unreadable pressure file cut a priority
@@ -81,8 +81,8 @@ Rules:
     low headroom. The headroom shown is the best usable account's (or the pooled weekly headroom, when lower),
 whichever limit binds.
 Pick mode (`executor-headroom pick`): prints and logs the provider for the next executor.
-With executors.neon.enabled, an available acp-agyc route can take a confined
-slice through neon-executor. Order defaults to last-resort, after the pooled providers.
+With executors.neon.enabled, the bb provider route named by executors.neon.route_id, when listed by
+`bb provider list`, can take a confined slice. Order defaults to last-resort, after the pooled providers.
 Use first-eligible to try Neon first and expires_at to set an RFC 3339 cutoff.
 Neon can start only when the coordinator has no running executor. Quota and
 rate-limit refusals cool the route down for 1800 seconds (design choice).
@@ -90,7 +90,8 @@ NEON_QUOTA_COOLDOWN_SECONDS overrides the retry delay with a positive integer.
 The ordinary host and WIP checks still apply.
 
 Run executor-headroom neon-status [--json] without a coordinator to read the
-quota log. The state is cooling-down until a UTC timestamp, available after a
+quota log ($EXECUTOR_HEADROOM_NEON_QUOTA_LOG, default $XDG_STATE_HOME/neon/quota.jsonl, a JSON line per
+attempt). The state is cooling-down until a UTC timestamp, available after a
 success or an elapsed cooldown if no cooldown is active, or unknown before
 either is observed. JSON returns state and until (null outside a cooldown).
 It also runs `agy -p /usage --output-format json` (no model call) and adds the Neon
@@ -104,6 +105,7 @@ providers against the one cap. Pass the provider the executor uses. A decision t
 cannot be logged is refused.
 """
 import argparse
+import calendar
 import json
 import decimal
 import fractions
@@ -115,7 +117,6 @@ import subprocess
 import sys
 import time
 import datetime
-import zoneinfo
 
 
 def _policy_module():
@@ -136,10 +137,6 @@ PRESSURE_FILE = policy_lib.PRESSURE_FILE
 COORDINATOR_MARKER = policy_lib.COORDINATOR_MARKER
 SEAT_MARKER = policy_lib.SEAT_MARKER
 POOLED_PROVIDERS = ("claude",)
-RESERVED_DAYS = (0, 1, 2)
-THURSDAY_KEEP = 1.0 / 3.0
-KEEP_SUSPENDED_UNTIL_MS = 0
-PACIFIC = zoneinfo.ZoneInfo("America/Los_Angeles")
 _PACE_RAW = os.environ.get("EXECUTOR_HEADROOM_PACE_AWARE", "codex,claude")
 PACE_AWARE_PROVIDERS = tuple(x.strip() for x in _PACE_RAW.split(",") if x.strip() and x.strip() != "none")
 MIN_REMAINING = 0.05
@@ -236,9 +233,14 @@ def util_windows(acct, now=None):
             yield w["utilization"], w.get("resetAt"), w.get("windowMinutes")
 
 
+def state_root():
+    """The state directory: $EXECUTOR_HEADROOM_STATE, else ~/.local/state/executor-headroom."""
+    return os.environ.get("EXECUTOR_HEADROOM_STATE") or os.path.expanduser("~/.local/state/executor-headroom")
+
+
 FORECAST_FRESH_S = 3 * 3600
 FORECAST_RESET_SLACK_S = 600
-FORECAST_FILE = os.path.join(os.path.expanduser("~"), ".local/state/quota-governor/forecast.json")
+FORECAST_NAME = "forecast.json"
 FORECAST_MAX_BYTES = 4 << 20
 _FORECAST = None
 _GUARD_FIRED = False
@@ -250,8 +252,8 @@ _RUNOUT = False
 def forecast_windows():
     """The windows of the shared forecast file, or [] when it is missing, stale or unreadable (fail open: the
     rules then apply as before, never looser). Read once per pool decision, never by running agent-cli, which
-    takes about a minute. EXECUTOR_HEADROOM_FORECAST names another file (a regular file only); the timer that
-    writes the default file is a separate unit."""
+    takes about a minute. The file is forecast.json in the state directory unless EXECUTOR_HEADROOM_FORECAST names
+    another one (a regular file only); whatever writes it is a separate unit."""
     global _FORECAST
     if _FORECAST is not None:
         return _FORECAST
@@ -261,7 +263,7 @@ def forecast_windows():
 
 def _forecast_read():
     wins = []
-    path = os.environ.get("EXECUTOR_HEADROOM_FORECAST") or FORECAST_FILE
+    path = os.environ.get("EXECUTOR_HEADROOM_FORECAST") or os.path.join(state_root(), FORECAST_NAME)
     try:
         if path:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -414,46 +416,48 @@ def pooled_weekly_headroom(states, policy):
     return max(headroom, 0.0)
 
 
-def weekly_rules_enabled():
-    return os.environ.get("EXECUTOR_HEADROOM_WEEKLY_RULES", "on") != "off"
+def weekly_rules(policy):
+    """The configured weekly rules, or None when they are absent or EXECUTOR_HEADROOM_WEEKLY_RULES=off."""
+    if os.environ.get("EXECUTOR_HEADROOM_WEEKLY_RULES", "on") == "off":
+        return None
+    return policy.weekly_rules
 
 
-def pacific_time(now):
-    return datetime.datetime.fromtimestamp(now / 1000.0, PACIFIC)
+def rules_time(now, rules):
+    return datetime.datetime.fromtimestamp(now / 1000.0, rules.timezone)
 
 
-def reserved_accounts():
-    raw = os.environ.get("EXECUTOR_HEADROOM_RESERVED_ACCOUNTS", "")
-    return tuple(part.strip() for part in raw.split(",") if part.strip())
+def reserved_day(now, rules):
+    """True on a reserved weekday in the rules' timezone."""
+    return rules_time(now, rules).weekday() in rules.reserved_weekdays
 
 
-def reserved_day(now):
-    """True from Monday 00:00 to Wednesday 24:00 Pacific."""
-    return pacific_time(now).weekday() in RESERVED_DAYS
-
-
-def next_thursday_noon(now):
-    """The next Thursday 12:00 Pacific strictly after now, in epoch milliseconds."""
-    t = pacific_time(now)
-    cand = (t + datetime.timedelta(days=(3 - t.weekday()) % 7)).replace(hour=12, minute=0, second=0, microsecond=0)
+def next_keep_deadline(now, rules):
+    """The next keep_until_weekday at keep_until_hour:00 in the rules' timezone strictly after now, in epoch ms."""
+    t = rules_time(now, rules)
+    cand = (t + datetime.timedelta(days=(rules.keep_until_weekday - t.weekday()) % 7)).replace(
+        hour=rules.keep_until_hour, minute=0, second=0, microsecond=0)
     if cand <= t:
         cand += datetime.timedelta(days=7)
     return int(cand.timestamp() * 1000)
 
 
-def thursday_keep(acct, now):
-    """The share of the 7-day window to leave unspent until the next Thursday noon Pacific: THURSDAY_KEEP when the
-    account's current weekly window runs past that noon (or its reset time is unknown), else 0 (the window rolls
-    over first). 0 when the rules are off or the account has no weekly window."""
-    if not weekly_rules_enabled():
+def keep_deadline_text(rules):
+    return "%s %02d:00 %s" % (calendar.day_name[rules.keep_until_weekday], rules.keep_until_hour, rules.timezone.key)
+
+
+def weekly_keep(acct, now, policy):
+    """The share of the 7-day window to leave unspent until the next keep deadline: keep_share when the
+    account's current weekly window runs past that deadline (or its reset time is unknown), else 0 (the window
+    rolls over first). 0 when the rules are off, suspended, or the account has no weekly window."""
+    rules = weekly_rules(policy)
+    if rules is None or not rules.keep_share:
         return 0.0
-    raw = os.environ.get("EXECUTOR_HEADROOM_KEEP_SUSPENDED_UNTIL_MS", "").strip()
-    suspended_until = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 16 else KEEP_SUSPENDED_UNTIL_MS
-    if now < suspended_until:
+    if rules.keep_suspended_until_ms is not None and now < rules.keep_suspended_until_ms:
         return 0.0
     for _, reset, minutes in util_windows(acct, now):
         if minutes == WEEK_MIN:
-            return THURSDAY_KEEP if not reset or reset > next_thursday_noon(now) else 0.0
+            return rules.keep_share if not reset or reset > next_keep_deadline(now, rules) else 0.0
     return 0.0
 
 
@@ -471,9 +475,10 @@ def usability(acct, now, policy):
     seen = acct.get("observedAt")
     if seen is None or now - seen > policy.stale_ms:
         return "stale"
-    if acct.get("provider") == "claude" and weekly_rules_enabled() and reserved_day(now) \
-            and str(acct.get("id") or "").startswith(reserved_accounts()):
-        return "reserved-mon-wed"
+    rules = weekly_rules(policy)
+    if acct.get("provider") in POOLED_PROVIDERS and rules is not None and rules.reserved_accounts \
+            and reserved_day(now, rules) and str(acct.get("id") or "").startswith(rules.reserved_accounts):
+        return "reserved-day"
     return None
 
 
@@ -481,9 +486,16 @@ def ladder(headroom, policy):
     return policy.rung(headroom)[1]
 
 
-def neon_quota_status(now):
+def neon_quota_log():
+    explicit = os.environ.get("EXECUTOR_HEADROOM_NEON_QUOTA_LOG")
+    if explicit:
+        return explicit
     root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    path = os.path.join(root, "neon-executor/quota.jsonl")
+    return os.path.join(root, "neon", "quota.jsonl")
+
+
+def neon_quota_status(now):
+    path = neon_quota_log()
     unknown = {"state": "unknown", "until": None}
     last_refusal = None
     saw_success = False
@@ -616,8 +628,11 @@ def pool_allowed(provider, now, policy):
         quota = neon_quota_status(now)
         if quota["state"] == "cooling-down":
             return 0, None, "Neon quota cooling down until " + quota["until"], False
+        route = policy.neon_route_id
+        if route is None:
+            return 0, None, "confined Neon route not configured (executors.neon.route_id)", False
         try:
-            available = any(row.get("id") == "acp-agyc" for row in bb_json(["provider", "list"]))
+            available = any(row.get("id") == route for row in bb_json(["provider", "list"]))
         except READ_ERRORS + (TypeError,):
             available = False
         if not available:
@@ -667,7 +682,7 @@ def pool_allowed(provider, now, policy):
     expired_only = 0
     for a in mine:
         why = usability(a, now, policy)
-        if why and why != "reserved-mon-wed":
+        if why and why != "reserved-day":
             skipped[str(a.get("id"))[:8]] = why
             continue
         w = weekly_state(a, now)
@@ -685,7 +700,7 @@ def pool_allowed(provider, now, policy):
             skipped[str(a.get("id"))[:8]] = why
             if provider in PACE_AWARE_PROVIDERS and w is not None and runs_out_before_reset(a, now):
                 _RUNOUT = True
-            keep = thursday_keep(a, now)
+            keep = weekly_keep(a, now, policy)
             keeps.append(keep)
             h = account_headroom(a, now, policy, provider if not keep else None)
             if h is not None:
@@ -695,7 +710,7 @@ def pool_allowed(provider, now, policy):
         if provider in PACE_AWARE_PROVIDERS and runs_out_before_reset(a, now):
             runs_out = True
             _RUNOUT = True
-        keep = thursday_keep(a, now) if provider == "claude" else 0.0
+        keep = weekly_keep(a, now, policy) if provider in POOLED_PROVIDERS else 0.0
         keeps.append(keep)
         h = account_headroom(a, now, policy, provider if not keep else None)
         if h is None and list(util_windows(a)) and not list(util_windows(a, now)):
@@ -727,7 +742,8 @@ def pool_allowed(provider, now, policy):
         best = pooled
         detail = "%s of %d usable%s" % (detail_pool, usable, ", skipped %s" % skipped if skipped else "")
     if any(keeps):
-        detail += "; keeping %d%% of the weekly window until Thursday noon Pacific" % round(100 * max(keeps))
+        detail += "; keeping %d%% of the weekly window until %s" % (round(100 * max(keeps)),
+                                                                    keep_deadline_text(policy.weekly_rules))
     index, allowed = policy.rung(best)
     if accepting is not True:
         return min(allowed, unknown), round(best, 3), "unknown: pool acceptance not reported; " + detail, False
@@ -795,16 +811,17 @@ def count_running_read(coordinator, provider):
     return own, host, (by_id.get(coordinator) or {}).get("title") or ""
 
 
-GOVERNOR_FILE = os.path.join(os.path.expanduser("~"), ".local/state/quota-governor/throttle.json")
+GOVERNOR_NAME = "governor.json"
 GOVERNOR_FRESH_S = 40 * 60
 
 
 def governor_cap(provider, now, path=None, priority=False):
-    """(cap or None, note). The quota governor's allowed_max for claude, only while its file is fresh;
-    a missing, stale or malformed file fails open."""
+    """(cap or None, note). An external quota governor's allowed_max for claude, only while its file is fresh;
+    a missing, stale or malformed file fails open. The file is governor.json in the state directory unless
+    EXECUTOR_HEADROOM_GOVERNOR names another one."""
     if provider != "claude":
         return None, ""
-    gpath = path or os.environ.get("QUOTA_GOVERNOR_STATE", GOVERNOR_FILE)
+    gpath = path or os.environ.get("EXECUTOR_HEADROOM_GOVERNOR") or os.path.join(state_root(), GOVERNOR_NAME)
     try:
         g = _once(("governor", gpath), lambda: json.load(open(gpath)))
         age = now / 1000.0 - float(g["updated_at"])
@@ -818,14 +835,11 @@ def governor_cap(provider, now, path=None, priority=False):
         return None, ""
 
 
-WIP_CAP = 3
-WIP_TRIAL_S = 14 * 86400
 WIP_STAMP = "wip-trial-start"
 WIP_LAPSED = "wip-trial-lapsed"
 BD_TIMEOUT_S = 60
 OVERRIDE_BEAD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9]+(?:\.\d+)*")
 BEAD_RE = re.compile(r"\b[a-z][a-z0-9]*-[a-z0-9]+(?:\.\d+)*\b")
-ACTOR_PREFIXES = ("codex", "claude", "sol", "sonnet", "opus", "astra")
 WIP_STAMP_MIN_MS = 1577836800000
 WIP_STAMP_SKEW_MS = 0
 WIP_STAMP_MAX_BYTES = 64
@@ -850,13 +864,13 @@ class BdError(RuntimeError):
 TRANSPORT_ERRORS = (BbError, BdError, OSError, subprocess.SubprocessError)
 
 
-def bd_dir():
-    return os.environ.get("EXECUTOR_HEADROOM_BD_DIR") or os.path.expanduser("~/hub")
+def bd_dir(policy):
+    return os.environ.get("EXECUTOR_HEADROOM_BD_DIR") or policy.hub_dir
 
 
-def bd_run(args):
+def bd_run(args, policy):
     p = run_group([os.environ.get("BD", "bd"), "--actor", "executor-headroom"] + args,
-                  BD_TIMEOUT_S, cwd=bd_dir(), errors="surrogateescape")
+                  BD_TIMEOUT_S, cwd=bd_dir(policy), errors="surrogateescape")
     if p.returncode != 0:
         err = p.stderr.encode("utf-8", "replace").decode("utf-8", "replace")
         raise BdError("bd %s failed: %s" % (" ".join(args[:2]), err.strip()[:200]))
@@ -899,7 +913,7 @@ def wip_threads():
 WAIT_LABEL = "waiting"
 
 
-def wip_beads(coordinator):
+def wip_beads(coordinator, policy):
     """(in-progress beads that belong to this coordinator, coordinator title)."""
     threads = wip_threads()
     title = next((t.get("title") or "" for t in threads if t.get("id") == coordinator), "")
@@ -910,10 +924,12 @@ def wip_beads(coordinator):
         if c.get("status") == "active":
             named.update(BEAD_RE.findall((c.get("title") or "").lower()))
     slug = project_slug(title)
-    actor_re = re.compile(r"^(?:(?:%s)-)?%s-coord(?:inator)?$"
-                          % ("|".join(ACTOR_PREFIXES), re.escape(slug))) if slug else None
+    actors = policy.wip.actor_prefixes
+    actor_re = re.compile(r"^%s%s-coord(?:inator)?$"
+                          % ("(?:(?:%s)-)?" % "|".join(map(re.escape, actors)) if actors else "",
+                             re.escape(slug))) if slug else None
     try:
-        out = bd_run(["list", "--status", "in_progress", "--json", "--limit", "0"])
+        out = bd_run(["list", "--status", "in_progress", "--json", "--limit", "0"], policy)
     except Malformed:
         raise
     except TRANSPORT_ERRORS as exc:
@@ -1018,13 +1034,13 @@ def write_lapsed_marker(now):
             continue
 
 
-def wip_override(rec, coordinator, title, override, reason, info, why):
+def wip_override(rec, coordinator, title, override, reason, info, why, policy):
     """Write the override reason as a note on the bead, then allow the spawn; if the note
     cannot be written, refuse."""
-    note = ("WIP cap override (trial): %s. Coordinator %s (%s): %s; spawning an "
+    note = ("WIP cap override: %s. Coordinator %s (%s): %s; spawning an "
             "executor on this bead anyway." % (reason, coordinator, title or "untitled", why))
     try:
-        bd_run(["comments", "add", override, note])
+        bd_run(["comments", "add", override, note], policy)
     except (Malformed, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return dict(rec, spawn=False, binding="wip-override-failed",
                     wip=dict(info, state="override-failed"),
@@ -1033,42 +1049,49 @@ def wip_override(rec, coordinator, title, override, reason, info, why):
                 reason=rec["reason"] + "; WIP cap overridden for %s (%s)" % (override, reason))
 
 
-def wip_gate(rec, coordinator, now, bead=None, override=None, reason=None):
+def wip_gate(rec, coordinator, now, policy, bead=None, override=None, reason=None):
     """Apply the WIP cap to a decision that would otherwise spawn. Returns the (possibly
-    refused) record. The override bypasses only this cap; every other limit already
-    allowed the spawn. A bd outage fails open (design choice: the trial rule must not stop
-    all executor work when the tracker is down); the record says so."""
-    if lapsed_marker_exists():
-        return dict(rec, wip=dict(state="lapsed", cap=WIP_CAP))
-    start = wip_trial_start(now)
-    if start is not None and now - start > WIP_TRIAL_S * 1000:
-        write_lapsed_marker(now)
-        return dict(rec, wip=dict(state="lapsed", cap=WIP_CAP))
+    refused) record, unchanged when executors.wip is off. The override bypasses only this cap;
+    every other limit already allowed the spawn. A bd outage fails open (design choice: the
+    WIP rule must not stop all executor work when the tracker is down); the record says so."""
+    wip = policy.wip
+    if wip is None:
+        return rec
+    cap = wip.cap
+    start = None
+    if wip.trial_s is not None:
+        if lapsed_marker_exists():
+            return dict(rec, wip=dict(state="lapsed", cap=cap))
+        start = wip_trial_start(now)
+        if start is not None and now - start > wip.trial_s * 1000:
+            write_lapsed_marker(now)
+            return dict(rec, wip=dict(state="lapsed", cap=cap))
     title = ""
     try:
-        beads, title = wip_beads(coordinator)
+        beads, title = wip_beads(coordinator, policy)
         counted = [b for b in beads if b["id"] != bead]
     except WipOutage as exc:
-        return dict(rec, wip=dict(state="unavailable", cap=WIP_CAP),
+        return dict(rec, wip=dict(state="unavailable", cap=cap),
                     reason=rec["reason"] + "; wip count unavailable (%s)" % exc)
     except Exception as exc:  # noqa: BLE001
-        info = dict(state="malformed", cap=WIP_CAP, error=("%s: %s" % (type(exc).__name__, exc))[:200])
+        info = dict(state="malformed", cap=cap, error=("%s: %s" % (type(exc).__name__, exc))[:200])
         if override and reason:
             return wip_override(rec, coordinator, title, override, reason, info,
-                                "the WIP inputs could not be read (%s)" % exc)
+                                "the WIP inputs could not be read (%s)" % exc, policy)
         return dict(rec, spawn=False, binding="wip-malformed", wip=info,
                     reason="WIP cap: the tracker or thread list answered but could not be read (%s), "
                            "so the cap cannot be checked. Retry; for an urgent fix or owner-requested "
                            "work pass --wip-override <bead> --wip-reason <why>; report a repeat "
                            "to the vizier." % exc)
-    info = dict(state="ok", cap=WIP_CAP, count=len(counted), beads=[b["id"] for b in counted],
-                trial_start_known=start is not None)
-    if len(counted) < WIP_CAP:
+    info = dict(state="ok", cap=cap, count=len(counted), beads=[b["id"] for b in counted])
+    if wip.trial_s is not None:
+        info["trial_start_known"] = start is not None
+    if len(counted) < cap:
         return dict(rec, wip=info)
     listing = "; ".join("%s (%s)" % (b["id"], b["title"]) for b in counted[:8])
     if override and reason:
         return wip_override(rec, coordinator, title, override, reason, info,
-                            "%d beads in progress at cap %d" % (len(counted), WIP_CAP))
+                            "%d beads in progress at cap %d" % (len(counted), cap), policy)
     hint = ""
     if counted and all(b.get("waiting") for b in counted):
         info["all_waiting"] = True
@@ -1076,11 +1099,12 @@ def wip_gate(rec, coordinator, now, bead=None, override=None, reason=None):
                 "(%s), then pick again; other ready beads can start meanwhile."
                 % (WAIT_LABEL, "; ".join("bd update %s --status deferred" % b["id"] for b in counted)))
     return dict(rec, spawn=False, binding="wip-cap", wip=info,
-                reason="WIP cap: %s has %d beads in progress (cap %d, trial). Finish or park one "
+                reason="WIP cap: %s has %d beads in progress (cap %d%s). Finish or park one "
                        "first (bd update <id> --status open or deferred), then pick again; for an "
                        "urgent fix or owner-requested work pass --wip-override <bead> --wip-reason "
                        "<why>. In progress: %s.%s"
-                       % (title or coordinator, len(counted), WIP_CAP, listing, hint))
+                       % (title or coordinator, len(counted), cap, ", trial" if wip.trial_s is not None else "",
+                          listing, hint))
 
 
 def _decide(provider, coordinator, now, policy):
@@ -1347,7 +1371,7 @@ def main(argv=None):
         r = pick(args.coordinator, now, policy) if args.provider == "pick" else \
             decide(args.provider, args.coordinator, now, policy)
         if r["spawn"]:
-            r = wip_gate(r, args.coordinator, now, bead=args.bead,
+            r = wip_gate(r, args.coordinator, now, policy, bead=args.bead,
                          override=args.wip_override, reason=args.wip_reason)
         return r
     rec = with_thread_snapshot(run)

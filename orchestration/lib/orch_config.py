@@ -26,8 +26,8 @@ RFC3339 = re.compile(
 )
 
 
-def neon_expiry_ms(value):
-    error = 'config.executors.neon.expires_at: expected a parseable RFC 3339 timestamp'
+def timestamp_ms(value, field):
+    error = 'config.executors.%s: expected a parseable RFC 3339 timestamp' % field
     match = RFC3339.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         raise ValueError(error)
@@ -117,7 +117,17 @@ def semantics(value):
     e = value['executors']
     neon = e.get('neon', {})
     if 'expires_at' in neon:
-        neon_expiry_ms(neon['expires_at'])
+        timestamp_ms(neon['expires_at'], 'neon.expires_at')
+    if neon.get('enabled') and 'route_id' not in neon:
+        raise ValueError('config.executors.neon.route_id: required when neon is enabled')
+    rules = e.get('weekly_rules')
+    if rules:
+        try:
+            ZoneInfo(rules['timezone'])
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError('config.executors.weekly_rules.timezone: unknown timezone') from exc
+        if 'keep_suspended_until' in rules:
+            timestamp_ms(rules['keep_suspended_until'], 'weekly_rules.keep_suspended_until')
     ladder = e['ladder']
     if not ladder or any(a['floor'] <= b['floor'] or a['allowed'] < b['allowed'] for a, b in zip(ladder, ladder[1:])):
         raise ValueError('ladder must descend')

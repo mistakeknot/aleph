@@ -370,6 +370,10 @@
             "expires_at": {
               "type": "string",
               "format": "date-time"
+            },
+            "route_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
             }
           },
           "required": [
@@ -410,6 +414,86 @@
             "per_coordinator_cap",
             "host_ceiling",
             "priority_host_ceiling"
+          ],
+          "additionalProperties": false
+        },
+        "weekly_rules": {
+          "type": "object",
+          "properties": {
+            "timezone": {
+              "type": "string"
+            },
+            "reserved_accounts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\S+$"
+              }
+            },
+            "reserved_weekdays": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6
+              }
+            },
+            "keep_share": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "keep_until_weekday": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            },
+            "keep_until_hour": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 23
+            },
+            "keep_suspended_until": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "timezone",
+            "reserved_accounts",
+            "reserved_weekdays",
+            "keep_share",
+            "keep_until_weekday",
+            "keep_until_hour"
+          ],
+          "additionalProperties": false
+        },
+        "wip": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "trial_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "actor_prefixes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+$"
+              }
+            }
+          },
+          "required": [
+            "enabled",
+            "cap",
+            "actor_prefixes"
           ],
           "additionalProperties": false
         }

@@ -5,7 +5,7 @@ id = "alex"
 display_name = "Alex"
 unix_user = "alex"
 timezone = "America/New_York"
-presence_window_seconds = 900
+presence_window_seconds = 1200
 root_shell_assumed = false
 
 [bb]
@@ -45,46 +45,46 @@ attribution_ids = ["alex"]
 
 [executors]
 per_coordinator_cap = 2
-host_ceiling = 6
+host_ceiling = 7
 unknown_data_max = 1
 use_account_pool = "auto"
 
 [executors.provider]
-low_headroom_switch = 0.30
-reserve = 0.10
-pace_penalty = 0.15
-stale_seconds = 1800
+low_headroom_switch = 0.25
+reserve = 0.125
+pace_penalty = 0.1875
+stale_seconds = 1500
 
 [[executors.ladder]]
-floor = 0.50
-allowed = 3
+floor = 0.625
+allowed = 4
 floor_inclusive = false
 
 [[executors.ladder]]
-floor = 0.25
+floor = 0.375
 allowed = 2
 floor_inclusive = true
 
 [[executors.ladder]]
-floor = 0.10
+floor = 0.125
 allowed = 1
 floor_inclusive = false
 
 [executors.priority]
 coordinators = []
-top_rung = 4
-host_ceiling = 14
-cpu_pressure_max = 50.0
+top_rung = 5
+host_ceiling = 13
+cpu_pressure_max = 40.0
 
 [executors.priority.top_rung_overrides]
-"Shop |" = 6
+"Shop |" = 8
 
 [seats]
 routing_overlay = "~/.config/aleph-orchestration/routing.overlay.yaml"
 
 [tracker]
 kind = "beads"
-hub_dir = "~/hub"
+hub_dir = "~/tracker"
 prefix = "ax"
 
 [github]
@@ -111,7 +111,7 @@ waits_resolver_dirs = []
 local_overlay_dir = "~/.config/aleph-orchestration/instructions.d"
 
 [instructions.byte_budgets]
-"AGENTS.md" = 40000
+"AGENTS.md" = 32000
 
 [coverage]
 accept_instruction_only = []

@@ -1,7 +1,7 @@
 S1 provides configuration staging and activation. Python 3.11 or later is required;
 there are no third party Python dependencies. These commands run from this directory:
 
-    python3 -m unittest discover -s tests -v
+    python3 -B -m unittest discover -s tests -v
     bin/orch render --config /absolute/operator.toml
     bin/orch apply GENERATION --config /absolute/operator.toml
     bin/orch snapshot --json --config /absolute/operator.toml
@@ -67,3 +67,38 @@ export directory. A pending entry names the slice that will neutralize its sourc
 it is never packaged. Every S1 export file must be ready and scanned before a push.
 The actual consumers, service managers and real adoption/access tests belong to
 later slices. Running this suite on Linux makes no claim about macOS qualification.
+
+Public source, tests and documentation carry no deployment value. Tests draw every
+capacity, ladder, schedule and identifier value from tests/synthetic.py, whose values
+are invented and deliberately differ from any real deployment; fixtures must agree
+with it (SyntheticFixtureTests). The suite must pass under an empty HOME and under a
+real one. Deployment values belong in the operator's operator.toml only.
+
+Before every push, the operator runs tools/deny-scan with a private patterns TSV
+supplied at run time. The file is never committed and never stored inside the work
+tree. Run it twice from this directory:
+
+    tools/deny-scan --patterns /private/deny.tsv
+    tools/deny-scan --patterns /private/deny.tsv --range origin/main..HEAD
+
+The first scans tracked and untracked, non-ignored files; the second scans each
+outgoing commit message and every added or changed blob. --instance adds the rules
+pack-leak-scan derives from an operator TOML. A line may exempt named rules with
+hygiene:allow(rule-id[,rule-id]) followed by a reason of three or more letters or
+digits; a bare marker exempts nothing. Add a marker only for a value that is not deployment
+data, such as an environment variable name. Output names rules and locations only.
+Exit status is 0 when clean, 1 when there is a hit, and 2 when the patterns,
+instance or git input is unusable. A push follows only a clean result.
+
+Executor rules that a deployment needs are operator configuration, absent by
+default: executors.weekly_rules (reserved account prefixes on reserved weekdays, and
+a share of each weekly window kept until a weekly deadline, in a named timezone,
+optionally suspended until a timestamp), executors.wip (an in-progress bead cap per
+coordinator, actor prefixes that identify a coordinator's beads, optional trial
+days) and executors.neon.route_id (required when Neon is enabled). bd runs in
+tracker.hub_dir. Environment overrides: EXECUTOR_HEADROOM_STATE (state directory),
+EXECUTOR_HEADROOM_GOVERNOR and EXECUTOR_HEADROOM_FORECAST (default governor.json and
+forecast.json in the state directory), EXECUTOR_HEADROOM_NEON_QUOTA_LOG (default
+neon/quota.jsonl under the XDG state directory), EXECUTOR_HEADROOM_BD_DIR (bd
+working directory) and EXECUTOR_HEADROOM_WEEKLY_RULES=off (disables the weekly
+rules without editing the configuration).

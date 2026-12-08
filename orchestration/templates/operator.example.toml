@@ -45,12 +45,13 @@ attribution_ids = ["alex"]
 
 [executors]
 per_coordinator_cap = 2
-host_ceiling = 6
+host_ceiling = 4
 unknown_data_max = 1
 use_account_pool = "auto"
 
 [executors.neon]
 enabled = false
+route_id = "example-neon-route"
 # order = "last-resort" # "first-eligible" tries Neon before Codex and Claude
 # expires_at = "2026-12-31T18:00:00Z" # Optional RFC 3339 cutoff
 
@@ -61,14 +62,9 @@ pace_penalty = 0.15
 stale_seconds = 1800
 
 [[executors.ladder]]
-floor = 0.50
-allowed = 3
-floor_inclusive = false
-
-[[executors.ladder]]
-floor = 0.25
+floor = 0.60
 allowed = 2
-floor_inclusive = true
+floor_inclusive = false
 
 [[executors.ladder]]
 floor = 0.10
@@ -77,18 +73,31 @@ floor_inclusive = false
 
 [executors.priority]
 coordinators = []
-top_rung = 4
-host_ceiling = 14
+top_rung = 3
+host_ceiling = 8
 cpu_pressure_max = 50.0
 
 [executors.priority.top_rung_overrides]
+
+[executors.weekly_rules]
+timezone = "UTC"
+reserved_accounts = []
+reserved_weekdays = []
+keep_share = 0.0
+keep_until_weekday = 0
+keep_until_hour = 0
+
+[executors.wip]
+enabled = false
+cap = 2
+actor_prefixes = []
 
 [seats]
 routing_overlay = "~/.config/aleph-orchestration/routing.overlay.yaml"
 
 [tracker]
 kind = "beads"
-hub_dir = "~/hub"
+hub_dir = "~/tracker"
 prefix = "ax"
 
 [github]

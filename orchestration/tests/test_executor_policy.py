@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import importlib.machinery
 import importlib.util
 import io
@@ -13,20 +14,35 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'bin'
 sys.path.insert(0, str(ROOT / 'lib'))
+sys.path.insert(0, str(ROOT / 'tests'))
 sys.dont_write_bytecode = True
 import executor_policy
 import orch_platform
 from orch_store import Store
+import synthetic as S
 
 FIXTURE = (ROOT / 'tests' / 'fixtures' / 'alex-full.toml').read_text()
 WEEK_MS = 7 * 24 * 3600 * 1000
 FIVE_H_MS = 5 * 3600 * 1000
+DAY_MS = 86400 * 1000
+(F1, A1, _), (F2, A2, _), (F3, A3, _) = S.LADDER
+HC = S.HOST_CEILING
+PHC = S.PRIORITY_HOST_CEILING
+TOP = S.PRIORITY_TOP_RUNG
+BC = S.BOOST_CAP
+BHC = S.BOOST_HOST_CEILING
+BPHC = S.BOOST_PRIORITY_HOST_CEILING
+TABLE_ANCHOR = '[seats]\n'
+AT_LIMIT = '%.2f' % S.CPU_PRESSURE_MAX
+OVER_LIMIT = '%.2f' % (S.CPU_PRESSURE_MAX + 0.01)
 
 FAKE_BB = '''#!/usr/bin/env python3
 import json, os, sys, time
@@ -100,7 +116,8 @@ class ToolCase(unittest.TestCase):
         self.set_pressure(1.0)
         env = {'BB': str(fake), 'FAKE_BB_DIR': str(self.bbdir), 'HOME': str(self.root),
                'EXECUTOR_HEADROOM_STATE': str(self.root / 'hstate'),
-               'QUOTA_GOVERNOR_STATE': str(self.root / 'governor-absent.json'),
+               'EXECUTOR_HEADROOM_GOVERNOR': str(self.root / 'governor-absent.json'),
+               'EXECUTOR_HEADROOM_NEON_QUOTA_LOG': str(self.root / 'neon-quota-absent.jsonl'),
                'EXECUTOR_HEADROOM_PRESSURE': str(self.pressure),
                'EXECUTOR_WATCHDOG_DIR': str(self.root / 'wstate'),
                'EXECUTOR_HEADROOM_WEEKLY_RULES': 'off',
@@ -113,6 +130,8 @@ class ToolCase(unittest.TestCase):
         self.addCleanup(pace.stop)
         self.addCleanup(patcher.stop)
         os.environ.pop('BB_THREAD_ID', None)
+        os.environ.pop('EXECUTOR_HEADROOM_BD_DIR', None)
+        os.environ.pop('EXECUTOR_HEADROOM_FORECAST', None)
         self.use()
 
     def instance_text(self, edits=()):
@@ -181,9 +200,9 @@ class LadderTests(ToolCase):
     def test_default_ladder_boundaries_and_inclusivity(self):
         up = lambda x: math.nextafter(x, 2.0)
         down = lambda x: math.nextafter(x, -1.0)
-        cases = [(1.0, 3), (up(0.5), 3), (0.5, 2), (down(0.5), 2), (0.3, 2),
-                 (up(0.25), 2), (0.25, 2), (down(0.25), 1), (0.2, 1),
-                 (up(0.1), 1), (0.1, 0), (down(0.1), 0), (0.05, 0), (0.0, 0)]
+        cases = [(1.0, A1), (up(F1), A1), (F1, A2), (down(F1), A2), ((F1 + F2) / 2, A2),
+                 (up(F2), A2), (F2, A2), (down(F2), A3), ((F2 + F3) / 2, A3),
+                 (up(F3), A3), (F3, 0), (down(F3), 0), (F3 / 2, 0), (0.0, 0)]
         for headroom, expected in cases:
             with self.subTest(headroom=headroom):
                 self.assertEqual(self.policy.rung(headroom)[1], expected)
@@ -191,33 +210,33 @@ class LadderTests(ToolCase):
 
     def test_rung_index_is_none_below_the_last_floor(self):
         self.assertEqual(self.policy.rung(1.0)[0], 0)
-        self.assertEqual(self.policy.rung(0.4)[0], 1)
-        self.assertEqual(self.policy.rung(0.2)[0], 2)
-        self.assertIsNone(self.policy.rung(0.1)[0])
+        self.assertEqual(self.policy.rung((F1 + F2) / 2)[0], 1)
+        self.assertEqual(self.policy.rung((F2 + F3) / 2)[0], 2)
+        self.assertIsNone(self.policy.rung(F3)[0])
+
+    def flipped(self, *indexes):
+        return [(S.rung_text(i), S.rung_text(i, not S.LADDER[i][2])) for i in indexes]
 
     def test_flipped_inclusivity_moves_each_boundary(self):
-        policy = self.use([('floor = 0.50\nallowed = 3\nfloor_inclusive = false',
-                            'floor = 0.50\nallowed = 3\nfloor_inclusive = true'),
-                           ('floor = 0.25\nallowed = 2\nfloor_inclusive = true',
-                            'floor = 0.25\nallowed = 2\nfloor_inclusive = false'),
-                           ('floor = 0.10\nallowed = 1\nfloor_inclusive = false',
-                            'floor = 0.10\nallowed = 1\nfloor_inclusive = true')])
-        for headroom, expected in [(0.5, 3), (math.nextafter(0.5, -1.0), 2), (0.25, 1),
-                                   (math.nextafter(0.25, 2.0), 2), (0.1, 1),
-                                   (math.nextafter(0.1, -1.0), 0)]:
+        policy = self.use(self.flipped(0, 1, 2))
+        for headroom, expected in [(F1, A1), (math.nextafter(F1, -1.0), A2), (F2, A3),
+                                   (math.nextafter(F2, 2.0), A2), (F3, A3),
+                                   (math.nextafter(F3, -1.0), 0)]:
             with self.subTest(headroom=headroom):
                 self.assertEqual(policy.rung(headroom)[1], expected)
 
     def test_ladder_values_come_from_the_config(self):
-        policy = self.use([('floor = 0.50\nallowed = 3', 'floor = 0.75\nallowed = 5')])
-        self.assertEqual(policy.rung(0.8)[1], 5)
-        self.assertEqual(policy.rung(0.75)[1], 2)
-        self.assertEqual(policy.rung(0.5)[1], 2)
+        floor = (1.0 + F1) / 2
+        policy = self.use([('floor = %r\nallowed = %d' % (F1, A1), 'floor = %r\nallowed = %d' % (floor, A1 + 1))])
+        self.assertEqual(policy.rung((1.0 + floor) / 2)[1], A1 + 1)
+        self.assertEqual(policy.rung(floor)[1], A2)
+        self.assertEqual(policy.rung(F1)[1], A2)
 
     def test_pool_places_exact_binary_headrooms_on_the_boundaries(self):
         now = now_ms()
-        for utilization, expected, top in [(0.0, 3, True), (0.25, 3, True), (0.5, 2, False),
-                                           (0.75, 2, False), (0.875, 1, False), (0.9375, 0, False)]:
+        for utilization, expected, top in [(0.0, A1, True), (1.0 - (1.0 + F1) / 2, A1, True), (1.0 - F1, A2, False),
+                                           (1.0 - F2, A2, False), (1.0 - (F2 + F3) / 2, A3, False),
+                                           (1.0 - F3, 0, False)]:
             with self.subTest(utilization=utilization):
                 self.pool([account(five=utilization)])
                 allowed, headroom, detail, is_top = EH.pool_allowed('claude', now, self.policy)
@@ -228,35 +247,36 @@ class LadderTests(ToolCase):
         self.assertEqual(EH.pool_allowed('claude', now, self.policy)[0], 0)
 
     def test_pool_boundary_follows_flipped_inclusivity(self):
-        self.use([('floor = 0.50\nallowed = 3\nfloor_inclusive = false',
-                   'floor = 0.50\nallowed = 3\nfloor_inclusive = true')])
-        self.pool([account(five=0.5)])
+        self.use(self.flipped(0))
+        self.pool([account(five=1.0 - F1)])
         allowed, _, _, top = EH.pool_allowed('claude', now_ms(), self.policy)
-        self.assertEqual((allowed, top), (3, True))
+        self.assertEqual((allowed, top), (A1, True))
 
     def test_best_account_wins_and_weekly_pace_penalty_applies(self):
         now = now_ms()
         self.pool([account(ident='aaaa0001', five=0.9), account(ident='bbbb0002', five=0.2)])
         self.assertEqual(EH.pool_allowed('claude', now, self.policy)[1], 0.8)
         self.pool([account(seven=0.5, seven_elapsed=0.25)])
-        self.assertEqual(EH.pool_allowed('claude', now, self.policy)[1], 0.35)
+        self.assertEqual(EH.pool_allowed('claude', now, self.policy)[1], round(0.5 - S.PACE_PENALTY, 3))
         self.pool([account(seven=0.5, seven_elapsed=0.75)])
         self.assertEqual(EH.pool_allowed('claude', now, self.policy)[1], 0.5)
 
     def test_pace_penalty_comes_from_the_config(self):
-        self.use([('pace_penalty = 0.15', 'pace_penalty = 0.05')])
+        self.use([('pace_penalty = %r' % S.PACE_PENALTY, 'pace_penalty = 0.05')])
         self.pool([account(seven=0.5, seven_elapsed=0.25)])
         self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[1], 0.45)
 
     def test_stale_seconds_come_from_the_config(self):
-        self.pool([account(five=0.1, age_ms=1000 * 1000)])
-        self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[0], 3)
-        self.pool([account(five=0.1, age_ms=1900 * 1000)])
+        fresh, stale = (S.STALE_SECONDS - 500) * 1000, (S.STALE_SECONDS + 400) * 1000
+        self.pool([account(five=0.1, age_ms=fresh)])
+        self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[0], A1)
+        self.pool([account(five=0.1, age_ms=stale)])
         self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[0], 0)
-        self.use([('stale_seconds = 1800', 'stale_seconds = 3600')])
-        self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[0], 3)
-        self.use([('stale_seconds = 1800', 'stale_seconds = 600')])
-        self.pool([account(five=0.1, age_ms=1000 * 1000)])
+        anchor = 'stale_seconds = %d' % S.STALE_SECONDS
+        self.use([(anchor, 'stale_seconds = %d' % (2 * S.STALE_SECONDS))])
+        self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[0], A1)
+        self.use([(anchor, 'stale_seconds = %d' % (S.STALE_SECONDS - 900))])
+        self.pool([account(five=0.1, age_ms=fresh)])
         self.assertEqual(EH.pool_allowed('claude', now_ms(), self.policy)[0], 0)
 
 
@@ -280,10 +300,10 @@ class PoolStateTests(ToolCase):
         self.use([('use_account_pool = "auto"', 'use_account_pool = "off"')])
         self.pool([], threads=self.fleet(own=2))
         self.assertFalse(self.decide()['spawn'])
-        self.pool([], threads=self.fleet(own=1, others=5))
+        self.pool([], threads=self.fleet(own=1, others=HC - 1))
         d = self.decide()
         self.assertFalse(d['spawn'])
-        self.assertIn('host ceiling 6 reached', d['reason'])
+        self.assertIn('host ceiling %d reached' % HC, d['reason'])
 
     def test_row2_required_with_an_absent_pool_allows_zero(self):
         self.mode('required')
@@ -425,7 +445,7 @@ class PoolStateTests(ToolCase):
         policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
         self.pool([account(five=0.1)], accepting=None, threads=self.fleet(title='Prio | coordinator'))
         self.assertEqual(self.decide()['allowed'], 1)
-        self.assertEqual(policy.top_rung_for('Prio | coordinator'), 4)
+        self.assertEqual(policy.top_rung_for('Prio | coordinator'), TOP)
 
     def test_row9_accepting_uses_the_ladder(self):
         for mode in self.MODES:
@@ -480,13 +500,13 @@ class DecideTests(ToolCase):
         self.assertEqual((d['running'], d['host_running']), (1, 1))
 
     def test_host_ceiling_refuses_and_comes_from_the_config(self):
-        self.top_pool(self.fleet(others=6))
+        self.top_pool(self.fleet(others=HC))
         d = self.decide()
         self.assertFalse(d['spawn'])
-        self.assertIn('host ceiling 6 reached', d['reason'])
-        self.top_pool(self.fleet(others=5))
+        self.assertIn('host ceiling %d reached' % HC, d['reason'])
+        self.top_pool(self.fleet(others=HC - 1))
         self.assertTrue(self.decide()['spawn'])
-        self.use([('host_ceiling = 6', 'host_ceiling = 3')])
+        self.use([('host_ceiling = %d' % HC, 'host_ceiling = 3')])
         self.top_pool(self.fleet(others=3))
         self.assertIn('host ceiling 3 reached', self.decide()['reason'])
 
@@ -510,7 +530,7 @@ class DecideTests(ToolCase):
     def test_priority_top_rung_replaces_the_cap_only_on_the_first_rung(self):
         self.prio()
         self.top_pool(self.fleet(title='Prio | coordinator'))
-        self.assertEqual(self.decide()['allowed'], 4)
+        self.assertEqual(self.decide()['allowed'], TOP)
         self.pool([account(five=0.6)], threads=self.fleet(title='Prio | coordinator'))
         self.assertEqual(self.decide()['allowed'], 2)
         self.pool([account(five=0.95)], threads=self.fleet(title='Prio | coordinator'))
@@ -523,36 +543,39 @@ class DecideTests(ToolCase):
 
     def test_top_rung_override_applies_to_its_prefix(self):
         policy = self.prio()
-        self.assertEqual(policy.top_rung_for('Shop | coordinator'), 6)
-        self.assertEqual(policy.top_rung_for('Prio | coordinator'), 4)
-        self.top_pool(self.fleet(title='Shop | coordinator'))
-        self.assertEqual(self.decide()['allowed'], 6)
+        prefix, override = S.TOP_RUNG_OVERRIDE
+        self.assertEqual(policy.top_rung_for(prefix + ' coordinator'), override)
+        self.assertEqual(policy.top_rung_for('Prio | coordinator'), TOP)
+        self.top_pool(self.fleet(title=prefix + ' coordinator'))
+        self.assertEqual(self.decide()['allowed'], override)
 
     def test_top_rung_and_overrides_come_from_the_config(self):
-        self.prio([('top_rung = 4', 'top_rung = 5'), ('"Shop |" = 6', '"Shop |" = 7')])
+        prefix, override = S.TOP_RUNG_OVERRIDE
+        self.prio([('top_rung = %d' % TOP, 'top_rung = %d' % (TOP + 1)),
+                   ('"%s" = %d' % (prefix, override), '"%s" = %d' % (prefix, override + 1))])
         self.top_pool(self.fleet(title='Prio | coordinator'))
-        self.assertEqual(self.decide()['allowed'], 5)
-        self.top_pool(self.fleet(title='Shop | coordinator'))
-        self.assertEqual(self.decide()['allowed'], 7)
+        self.assertEqual(self.decide()['allowed'], TOP + 1)
+        self.top_pool(self.fleet(title=prefix + ' coordinator'))
+        self.assertEqual(self.decide()['allowed'], override + 1)
 
     def test_priority_host_ceiling_is_higher_and_comes_from_the_config(self):
         self.prio()
-        self.top_pool(self.fleet(title='Prio | coordinator', others=6))
+        self.top_pool(self.fleet(title='Prio | coordinator', others=HC))
         self.assertTrue(self.decide()['spawn'])
-        self.top_pool(self.fleet(title='Prio | coordinator', others=14))
+        self.top_pool(self.fleet(title='Prio | coordinator', others=PHC))
         d = self.decide()
         self.assertFalse(d['spawn'])
-        self.assertIn('host ceiling 14 reached', d['reason'])
-        self.prio([('host_ceiling = 14', 'host_ceiling = 8')])
-        self.top_pool(self.fleet(title='Prio | coordinator', others=8))
-        self.assertIn('host ceiling 8 reached', self.decide()['reason'])
-        self.top_pool(self.fleet(title='Plain coordinator', others=6))
-        self.assertIn('host ceiling 6 reached', self.decide()['reason'])
+        self.assertIn('host ceiling %d reached' % PHC, d['reason'])
+        self.prio([('host_ceiling = %d' % PHC, 'host_ceiling = %d' % (HC + 1))])
+        self.top_pool(self.fleet(title='Prio | coordinator', others=HC + 1))
+        self.assertIn('host ceiling %d reached' % (HC + 1), self.decide()['reason'])
+        self.top_pool(self.fleet(title='Plain coordinator', others=HC))
+        self.assertIn('host ceiling %d reached' % HC, self.decide()['reason'])
 
     def test_cpu_pressure_above_the_limit_refuses_a_priority_spawn(self):
         self.prio()
         self.top_pool(self.fleet(title='Prio | coordinator'))
-        for value, expected in [('50.00', True), ('50.01', False), ('0.00', True), ('99.00', False)]:
+        for value, expected in [(AT_LIMIT, True), (OVER_LIMIT, False), ('0.00', True), ('99.00', False)]:
             with self.subTest(pressure=value):
                 self.set_pressure(value)
                 d = self.decide()
@@ -560,7 +583,7 @@ class DecideTests(ToolCase):
                 self.assertEqual('cpu pressure' in d['reason'], not expected)
 
     def test_cpu_pressure_limit_comes_from_the_config(self):
-        self.prio([('cpu_pressure_max = 50.0', 'cpu_pressure_max = 10.0')])
+        self.prio([('cpu_pressure_max = %r' % S.CPU_PRESSURE_MAX, 'cpu_pressure_max = 10.0')])
         self.top_pool(self.fleet(title='Prio | coordinator'))
         self.set_pressure('20.00')
         self.assertFalse(self.decide()['spawn'])
@@ -589,8 +612,8 @@ class DecideTests(ToolCase):
                 self.assertFalse(self.decide()['spawn'])
         self.set_pressure('1.00')
 
-    BOOST = ('[executors.priority]\n', '[executors.codex_boost]\nenabled = true\nper_coordinator_cap = 4\n'
-             'host_ceiling = 16\npriority_host_ceiling = 22\n\n[executors.priority]\n')
+    BOOST = ('[executors.priority]\n', '[executors.codex_boost]\nenabled = true\nper_coordinator_cap = %d\n'
+             'host_ceiling = %d\npriority_host_ceiling = %d\n\n[executors.priority]\n' % (BC, BHC, BPHC))
 
     def codex_top(self, threads):
         self.pool([account(provider='codex', five=0.1)], threads=threads)
@@ -600,47 +623,51 @@ class DecideTests(ToolCase):
 
     def test_codex_boost_raises_cap_and_ceiling_for_codex_picks_only(self):
         self.boost()
-        self.codex_top(self.fleet(title='Plain coordinator', own=3, others=10))
+        self.codex_top(self.fleet(title='Plain coordinator', own=BC - 1, others=BHC - BC - 1))
         d = self.decide('codex')
-        self.assertEqual((d['allowed'], d['spawn']), (4, True))
+        self.assertEqual((d['allowed'], d['spawn']), (BC, True))
         self.assertIn('codex boost', d['reason'])
-        self.codex_top(self.fleet(title='Plain coordinator', own=4))
+        self.codex_top(self.fleet(title='Plain coordinator', own=BC))
         self.assertFalse(self.decide('codex')['spawn'])
-        self.codex_top(self.fleet(title='Plain coordinator', own=2, others=14))
+        self.codex_top(self.fleet(title='Plain coordinator', own=2, others=BHC - 2))
         d = self.decide('codex')
         self.assertFalse(d['spawn'])
-        self.assertIn('host ceiling 16 reached', d['reason'])
+        self.assertIn('host ceiling %d reached' % BHC, d['reason'])
 
     def test_codex_boost_leaves_claude_limits_unchanged(self):
         self.boost()
         self.top_pool(self.fleet(title='Plain coordinator', own=2))
         d = self.decide('claude')
         self.assertEqual((d['allowed'], d['spawn']), (2, False))
-        self.top_pool(self.fleet(title='Plain coordinator', own=0, others=6))
-        self.assertIn('host ceiling 6 reached', self.decide('claude')['reason'])
+        self.top_pool(self.fleet(title='Plain coordinator', own=0, others=HC))
+        self.assertIn('host ceiling %d reached' % HC, self.decide('claude')['reason'])
 
-    OVERRIDE = [('priority_host_ceiling = 22\n',
-                 'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"sample |" = 10\n')]
+    def overrides(self, body):
+        anchor = 'priority_host_ceiling = %d\n' % BPHC
+        return self.boost([(anchor, anchor + '\n[executors.codex_boost.cap_overrides]\n' + body)])
+
+    OVERRIDE = '"sample |" = %d\n' % S.BOOST_CAP_OVERRIDE
 
     def test_codex_boost_cap_override_applies_to_one_coordinator_only(self):
-        self.boost(self.OVERRIDE)
-        self.codex_top(self.fleet(title='sample | coordinator', own=9, others=2))
+        self.overrides(self.OVERRIDE)
+        over = S.BOOST_CAP_OVERRIDE
+        self.codex_top(self.fleet(title='sample | coordinator', own=over - 1, others=2))
         d = self.decide('codex')
-        self.assertEqual((d['allowed'], d['spawn']), (10, True))
-        self.codex_top(self.fleet(title='sample | coordinator', own=10))
+        self.assertEqual((d['allowed'], d['spawn']), (over, True))
+        self.codex_top(self.fleet(title='sample | coordinator', own=over))
         self.assertFalse(self.decide('codex')['spawn'])
-        self.codex_top(self.fleet(title='Plain coordinator', own=4))
+        self.codex_top(self.fleet(title='Plain coordinator', own=BC))
         d = self.decide('codex')
-        self.assertEqual((d['allowed'], d['spawn']), (4, False))
+        self.assertEqual((d['allowed'], d['spawn']), (BC, False))
 
     def test_codex_boost_cap_override_keeps_the_other_limits(self):
-        self.boost(self.OVERRIDE)
-        self.codex_top(self.fleet(title='sample | coordinator', own=3, others=13))
+        self.overrides(self.OVERRIDE)
+        self.codex_top(self.fleet(title='sample | coordinator', own=3, others=BHC - 3))
         d = self.decide('codex')
         self.assertFalse(d['spawn'])
-        self.assertIn('host ceiling 16 reached', d['reason'])
+        self.assertIn('host ceiling %d reached' % BHC, d['reason'])
         self.codex_top(self.fleet(title='sample | coordinator', own=2))
-        self.set_pressure('50.01')
+        self.set_pressure(OVER_LIMIT)
         self.assertIn('cpu pressure', self.decide('codex')['reason'])
         self.set_pressure('1.00')
         self.top_pool(self.fleet(title='sample | coordinator', own=2))
@@ -650,31 +677,27 @@ class DecideTests(ToolCase):
         self.assertEqual((d['allowed'], d['spawn']), (2, False))
 
     def test_codex_boost_cap_override_outside_the_boost_limits_is_refused(self):
-        for bad in ('3', '17'):
-            with self.assertRaises(ValueError):
-                self.boost([('priority_host_ceiling = 22\n',
-                             'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"sample |" = %s\n' % bad)])
+        for bad in (BC - 1, BHC + 1):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.overrides('"sample |" = %d\n' % bad)
 
     def test_codex_boost_cap_override_empty_prefix_is_refused(self):
         with self.assertRaises(ValueError):
-            self.boost([('priority_host_ceiling = 22\n',
-                         'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"" = 10\n')])
+            self.overrides('"" = %d\n' % S.BOOST_CAP_OVERRIDE)
 
     def test_codex_boost_cap_override_root_key_is_not_a_path(self):
-        self.boost([('priority_host_ceiling = 22\n',
-                     'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n"root" = 10\n')])
-        self.codex_top(self.fleet(title='root coordinator', own=9))
-        self.assertEqual(self.decide('codex')['allowed'], 10)
+        self.overrides('"root" = %d\n' % S.BOOST_CAP_OVERRIDE)
+        self.codex_top(self.fleet(title='root coordinator', own=S.BOOST_CAP_OVERRIDE - 1))
+        self.assertEqual(self.decide('codex')['allowed'], S.BOOST_CAP_OVERRIDE)
 
     def test_codex_boost_cap_override_most_specific_prefix_wins(self):
-        for body in ('"sample |" = 5\n"sample | coordinator" = 10\n',
-                     '"sample | coordinator" = 10\n"sample |" = 5\n'):
-            self.boost([('priority_host_ceiling = 22\n',
-                         'priority_host_ceiling = 22\n\n[executors.codex_boost.cap_overrides]\n' + body)])
-            self.codex_top(self.fleet(title='sample | coordinator', own=9))
-            self.assertEqual(self.decide('codex')['allowed'], 10)
-            self.codex_top(self.fleet(title='sample | other', own=4))
-            self.assertEqual(self.decide('codex')['allowed'], 5)
+        broad, narrow = '"sample |" = %d\n' % (BC + 1), '"sample | coordinator" = %d\n' % S.BOOST_CAP_OVERRIDE
+        for body in (broad + narrow, narrow + broad):
+            self.overrides(body)
+            self.codex_top(self.fleet(title='sample | coordinator', own=S.BOOST_CAP_OVERRIDE - 1))
+            self.assertEqual(self.decide('codex')['allowed'], S.BOOST_CAP_OVERRIDE)
+            self.codex_top(self.fleet(title='sample | other', own=BC))
+            self.assertEqual(self.decide('codex')['allowed'], BC + 1)
 
     def test_codex_boost_needs_the_top_rung(self):
         self.boost()
@@ -693,11 +716,11 @@ class DecideTests(ToolCase):
     def test_codex_boost_applies_the_pressure_refusal_to_ordinary_coordinators(self):
         self.boost()
         self.codex_top(self.fleet(title='Plain coordinator', own=2))
-        self.set_pressure('50.01')
+        self.set_pressure(OVER_LIMIT)
         d = self.decide('codex')
         self.assertFalse(d['spawn'])
         self.assertIn('cpu pressure', d['reason'])
-        self.set_pressure('50.00')
+        self.set_pressure(AT_LIMIT)
         self.assertTrue(self.decide('codex')['spawn'])
         self.pressure.unlink()
         d = self.decide('codex')
@@ -707,30 +730,30 @@ class DecideTests(ToolCase):
 
     def test_codex_boost_priority_ceiling_and_top_rung(self):
         self.boost()
-        self.codex_top(self.fleet(title='Prio | coordinator', own=3, others=18))
+        self.codex_top(self.fleet(title='Prio | coordinator', own=TOP - 1, others=BHC))
         d = self.decide('codex')
-        self.assertEqual((d['allowed'], d['spawn']), (4, True))
-        self.codex_top(self.fleet(title='Prio | coordinator', own=1, others=21))
-        self.assertIn('host ceiling 22 reached', self.decide('codex')['reason'])
-        self.codex_top(self.fleet(title='Prio | coordinator', own=1, others=14))
+        self.assertEqual((d['allowed'], d['spawn']), (TOP, True))
+        self.codex_top(self.fleet(title='Prio | coordinator', own=1, others=BPHC - 1))
+        self.assertIn('host ceiling %d reached' % BPHC, self.decide('codex')['reason'])
+        self.codex_top(self.fleet(title='Prio | coordinator', own=1, others=PHC - 1))
         self.assertTrue(self.decide('claude')['spawn'] is False)
 
     def test_codex_boost_needs_the_pool_strictly_above_the_floor(self):
         self.boost()
-        self.pool([account(provider='codex', five=0.5)], threads=self.fleet(title='Plain coordinator', own=2))
+        self.pool([account(provider='codex', five=1.0 - F1)], threads=self.fleet(title='Plain coordinator', own=2))
         d = self.decide('codex')
         self.assertEqual((d['allowed'], d['spawn']), (2, False))
         self.assertNotIn('codex boost', d['reason'])
 
     def test_codex_boost_keeps_the_claude_priority_ceiling(self):
         self.boost()
-        self.top_pool(self.fleet(title='Prio | coordinator', own=1, others=13))
-        self.assertIn('host ceiling 14 reached', self.decide('claude')['reason'])
+        self.top_pool(self.fleet(title='Prio | coordinator', own=1, others=PHC - 1))
+        self.assertIn('host ceiling %d reached' % PHC, self.decide('claude')['reason'])
 
     def test_codex_boost_priority_refuses_under_cpu_pressure(self):
         self.boost()
         self.codex_top(self.fleet(title='Prio | coordinator', own=1))
-        self.set_pressure('50.01')
+        self.set_pressure(OVER_LIMIT)
         d = self.decide('codex')
         self.assertFalse(d['spawn'])
         self.assertIn('cpu pressure', d['reason'])
@@ -738,29 +761,29 @@ class DecideTests(ToolCase):
 
     def test_a_boost_host_ceiling_below_the_ordinary_limits_is_refused(self):
         with self.assertRaises(ValueError):
-            self.boost([('host_ceiling = 16', 'host_ceiling = 5')])
+            self.boost([('host_ceiling = %d' % BHC, 'host_ceiling = %d' % (HC - 1))])
         with self.assertRaises(ValueError):
-            self.boost([('priority_host_ceiling = 22', 'priority_host_ceiling = 15')])
+            self.boost([('priority_host_ceiling = %d' % BPHC, 'priority_host_ceiling = %d' % (max(BHC, PHC) - 1))])
 
     def test_a_boost_below_the_ordinary_limits_is_refused(self):
         with self.assertRaises(ValueError):
-            self.boost([('per_coordinator_cap = 4', 'per_coordinator_cap = 1')])
+            self.boost([('per_coordinator_cap = %d' % BC, 'per_coordinator_cap = %d' % (S.PER_COORDINATOR_CAP - 1))])
 
     def reserved(self):
         return 'Pack | coordinator'
 
     def test_reservation_exempts_only_the_first_executor_from_the_host_ceiling(self):
-        self.top_pool(self.fleet(title=self.reserved(), others=6))
+        self.top_pool(self.fleet(title=self.reserved(), others=HC))
         d = self.decide()
         self.assertTrue(d['spawn'])
         self.assertIn('pack slot exempt from host ceiling', d['reason'])
-        self.top_pool(self.fleet(title=self.reserved(), own=1, others=6))
+        self.top_pool(self.fleet(title=self.reserved(), own=1, others=HC))
         d = self.decide()
         self.assertFalse(d['spawn'])
-        self.assertIn('host ceiling 6 reached', d['reason'])
+        self.assertIn('host ceiling %d reached' % HC, d['reason'])
 
     def test_reservation_applies_only_to_its_prefix(self):
-        self.top_pool(self.fleet(title='Plain coordinator', others=6))
+        self.top_pool(self.fleet(title='Plain coordinator', others=HC))
         d = self.decide()
         self.assertFalse(d['spawn'])
         self.assertNotIn('exempt', d['reason'])
@@ -768,28 +791,28 @@ class DecideTests(ToolCase):
         self.assertEqual(self.policy.reservation('Pack | coordinator'), 'Pack |')
 
     def test_reservation_leaves_the_cap_and_the_ladder_unchanged(self):
-        self.pool([account(five=0.95)], threads=self.fleet(title=self.reserved(), others=6))
+        self.pool([account(five=0.95)], threads=self.fleet(title=self.reserved(), others=HC))
         self.assertFalse(self.decide()['spawn'])
         self.top_pool(self.fleet(title=self.reserved(), own=2))
         self.assertFalse(self.decide()['spawn'])
 
     def test_reservations_come_from_the_config(self):
         self.use([('title_prefix = "Pack |"', 'title_prefix = "Core |"')])
-        self.top_pool(self.fleet(title='Core | coordinator', others=6))
+        self.top_pool(self.fleet(title='Core | coordinator', others=HC))
         d = self.decide()
         self.assertTrue(d['spawn'])
         self.assertIn('core slot exempt', d['reason'])
-        self.top_pool(self.fleet(title='Pack | coordinator', others=6))
+        self.top_pool(self.fleet(title='Pack | coordinator', others=HC))
         self.assertFalse(self.decide()['spawn'])
 
     def test_exempt_executors_extends_the_exemption_to_a_second_executor(self):
         self.use([('first_executor_exempt_from_host_ceiling = true\n',
                    'first_executor_exempt_from_host_ceiling = true\nexempt_executors = 2\n')])
-        self.top_pool(self.fleet(title=self.reserved(), own=1, others=6))
+        self.top_pool(self.fleet(title=self.reserved(), own=1, others=HC))
         d = self.decide()
         self.assertTrue(d['spawn'])
         self.assertIn('pack slot exempt from host ceiling', d['reason'])
-        self.top_pool(self.fleet(title=self.reserved(), own=2, others=6))
+        self.top_pool(self.fleet(title=self.reserved(), own=2, others=HC))
         self.assertFalse(self.decide()['spawn'])
         self.assertEqual(self.policy.exempt_executors('Pack | coordinator'), 2)
         self.assertEqual(self.policy.exempt_executors('Plain coordinator'), 0)
@@ -803,28 +826,352 @@ class DecideTests(ToolCase):
         self.assertIn('running count unavailable', d['reason'])
 
 
-class ReservedAccountTests(ToolCase):
-    MONDAY_NOON_PACIFIC = 1796673600000
+class WeeklyRulesTests(ToolCase):
+    def setUp(self):
+        super().setUp()
+        rules = patch.dict(os.environ, {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'on'})
+        rules.start()
+        self.addCleanup(rules.stop)
 
-    def usable(self, ident):
-        return EH.usability(account(ident=ident, five=0.2), self.MONDAY_NOON_PACIFIC, self.policy)
+    def rules_policy(self, **changes):
+        table = S.toml_table('executors.weekly_rules', dict(S.WEEKLY_RULES, **changes))
+        return self.use([(TABLE_ANCHOR, table + '\n' + TABLE_ANCHOR)])
 
-    def test_reserved_prefix_is_empty_by_default(self):
-        with patch.dict(os.environ, {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'on'}):
-            os.environ.pop('EXECUTOR_HEADROOM_RESERVED_ACCOUNTS', None)
-            self.assertEqual(EH.reserved_accounts(), ())
-            self.assertIsNone(self.usable('zz11aa22-0000'))
+    def at(self, day_offset=0, hour=12, minute=0, tz=None):
+        year, month, day, _ = S.RESERVED_DAY_NOON
+        moment = datetime.datetime(year, month, day, hour, minute, tzinfo=ZoneInfo(tz or S.WEEKLY_RULES['timezone']))
+        return int((moment + datetime.timedelta(days=day_offset)).timestamp() * 1000)
 
-    def test_reserved_prefix_blocks_only_matching_accounts_on_reserved_days(self):
-        env = {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'on', 'EXECUTOR_HEADROOM_RESERVED_ACCOUNTS': ' zz11aa22 , ,qq33'}
-        with patch.dict(os.environ, env):
-            self.assertEqual(EH.reserved_accounts(), ('zz11aa22', 'qq33'))
-            self.assertEqual(self.usable('zz11aa22-0000'), 'reserved-mon-wed')
-            self.assertEqual(self.usable('qq33-0000'), 'reserved-mon-wed')
-            self.assertIsNone(self.usable('other-0000'))
-            thursday = self.MONDAY_NOON_PACIFIC + 3 * 86400000
-            acct = dict(account(ident='zz11aa22-0000', five=0.2), observedAt=thursday - 60000)
-            self.assertIsNone(EH.usability(acct, thursday, self.policy))
+    def usable(self, ident, now, provider='claude'):
+        acct = dict(account(provider=provider, ident=ident, five=0.2), observedAt=now - 60000)
+        return EH.usability(acct, now, self.policy)
+
+    def weekly(self, reset=None, seven=0.0):
+        acct = account(five=0.1)
+        acct['sevenDayUtilization'] = seven
+        if reset is not None:
+            acct['sevenDayResetAt'] = reset
+        return acct
+
+    def test_an_absent_table_turns_the_rules_off(self):
+        self.assertIsNone(self.policy.weekly_rules)
+        self.assertIsNone(EH.weekly_rules(self.policy))
+        reserved = S.WEEKLY_RULES['reserved_accounts'][0] + '-0000'
+        self.assertIsNone(self.usable(reserved, self.at()))
+        self.assertEqual(EH.weekly_keep(self.weekly(), self.at(), self.policy), 0.0)
+
+    def test_reserved_prefixes_are_skipped_only_on_reserved_days(self):
+        self.rules_policy()
+        for prefix in S.WEEKLY_RULES['reserved_accounts']:
+            ident = prefix + '-0000'
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.usable(ident, self.at()), 'reserved-day')
+                self.assertEqual(self.usable(ident, self.at(1)), 'reserved-day')
+                self.assertIsNone(self.usable(ident, self.at(-1)))
+                self.assertIsNone(self.usable(ident, self.at(2)))
+                self.assertIsNone(self.usable(ident, self.at(), provider='codex'))
+        self.assertIsNone(self.usable('other-0000', self.at()))
+
+    def test_reserved_days_follow_the_configured_timezone(self):
+        early = self.at(hour=0, minute=30)
+        ident = S.WEEKLY_RULES['reserved_accounts'][0] + '-0000'
+        self.rules_policy()
+        self.assertEqual(self.usable(ident, early), 'reserved-day')
+        self.rules_policy(timezone='UTC')
+        self.assertIsNone(self.usable(ident, early))
+
+    def test_the_environment_switch_turns_the_rules_off(self):
+        self.rules_policy()
+        ident = S.WEEKLY_RULES['reserved_accounts'][0] + '-0000'
+        with patch.dict(os.environ, {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'off'}):
+            self.assertIsNone(EH.weekly_rules(self.policy))
+            self.assertIsNone(self.usable(ident, self.at()))
+            self.assertEqual(EH.weekly_keep(self.weekly(), self.at(), self.policy), 0.0)
+
+    def test_an_empty_reserved_list_skips_no_account(self):
+        self.rules_policy(reserved_accounts=[])
+        self.assertIsNone(self.usable(S.WEEKLY_RULES['reserved_accounts'][0] + '-0000', self.at()))
+
+    def test_the_keep_deadline_is_the_next_configured_weekday_and_hour(self):
+        policy = self.rules_policy()
+        deadline = self.at(4, hour=S.WEEKLY_RULES['keep_until_hour'])
+        self.assertEqual(EH.next_keep_deadline(self.at(), policy.weekly_rules), deadline)
+        self.assertEqual(EH.next_keep_deadline(deadline, policy.weekly_rules), deadline + 7 * DAY_MS)
+        self.assertEqual(EH.next_keep_deadline(deadline - 1, policy.weekly_rules), deadline)
+        self.assertEqual(EH.keep_deadline_text(policy.weekly_rules), S.KEEP_DEADLINE_TEXT)
+
+    def test_the_keep_applies_only_while_the_window_outlasts_the_deadline(self):
+        self.rules_policy()
+        now = self.at()
+        deadline = EH.next_keep_deadline(now, self.policy.weekly_rules)
+        share = S.WEEKLY_RULES['keep_share']
+        self.assertEqual(EH.weekly_keep(self.weekly(deadline + 3600000), now, self.policy), share)
+        self.assertEqual(EH.weekly_keep(self.weekly(deadline - 3600000), now, self.policy), 0.0)
+        self.assertEqual(EH.weekly_keep(self.weekly(), now, self.policy), share)
+        self.assertEqual(EH.weekly_keep(account(five=0.1), now, self.policy), 0.0)
+        self.rules_policy(keep_share=0.0)
+        self.assertEqual(EH.weekly_keep(self.weekly(), now, self.policy), 0.0)
+
+    def test_the_keep_suspension_ends_at_its_timestamp(self):
+        now = self.at()
+        stamp = lambda ms: datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.rules_policy(keep_suspended_until=stamp(now + DAY_MS))
+        self.assertEqual(EH.weekly_keep(self.weekly(), now, self.policy), 0.0)
+        self.rules_policy(keep_suspended_until=stamp(now - DAY_MS))
+        self.assertEqual(EH.weekly_keep(self.weekly(), now, self.policy), S.WEEKLY_RULES['keep_share'])
+
+    def test_the_pool_subtracts_the_keep_and_reports_it(self):
+        self.rules_policy()
+        self.pool([self.weekly()])
+        allowed, headroom, detail, _ = EH.pool_allowed('claude', now_ms(), self.policy)
+        self.assertEqual(headroom, round(0.9 - S.WEEKLY_RULES['keep_share'], 3))
+        self.assertEqual(allowed, A1)
+        self.assertIn('keeping %d%% of the weekly window until %s'
+                      % (S.WEEKLY_RULES['keep_share'] * 100, S.KEEP_DEADLINE_TEXT), detail)
+        with patch.dict(os.environ, {'EXECUTOR_HEADROOM_WEEKLY_RULES': 'off'}):
+            allowed, headroom, detail, _ = EH.pool_allowed('claude', now_ms(), self.policy)
+        self.assertEqual(headroom, 0.9)
+        self.assertNotIn('keeping', detail)
+
+    def test_an_unknown_timezone_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.rules_policy(timezone='Nowhere/Synthetic')
+
+
+FAKE_BD = """#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["FAKE_BD_DIR"]
+with open(os.path.join(d, "bd-calls.log"), "a") as log:
+    log.write(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}) + "\\n")
+sys.stdout.write(open(os.path.join(d, "beads.json")).read())
+"""
+
+
+class WipTests(ToolCase):
+    COORDINATOR = 'Crate | coordinator'
+
+    def setUp(self):
+        super().setUp()
+        self.bddir = self.root / 'bd'
+        self.bddir.mkdir()
+        fake = self.bddir / 'bd'
+        fake.write_text(FAKE_BD)
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        self.beads([])
+        self.hub = self.root / 'hub'
+        self.hub.mkdir()
+        env = patch.dict(os.environ, {'BD': str(fake), 'FAKE_BD_DIR': str(self.bddir)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.rules([rule(['thread', 'list'], json.dumps([thread('c1', self.COORDINATOR)]))])
+
+    def beads(self, assignees):
+        rows = [{'id': 'zz-%d' % i, 'title': 'bead %d' % i, 'assignee': who} for i, who in enumerate(assignees)]
+        (self.bddir / 'beads.json').write_text(json.dumps(rows))
+
+    def bd_calls(self):
+        log = self.bddir / 'bd-calls.log'
+        return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+    def wip(self, prefixes=S.WIP_ACTOR_PREFIXES, extra='', enabled='true'):
+        table = '[executors.wip]\nenabled = %s\ncap = %d\nactor_prefixes = %s\n%s\n' % (
+            enabled, S.WIP_CAP, json.dumps(prefixes), extra)
+        return self.use([(TABLE_ANCHOR, table + TABLE_ANCHOR),
+                         ('hub_dir = "%s"' % S.HUB_DIR, 'hub_dir = "%s"' % self.hub)])
+
+    def gate(self):
+        return EH.wip_gate({'spawn': True, 'reason': 'ok'}, 'c1', now_ms(), self.policy)
+
+    def test_an_absent_table_leaves_the_decision_unchanged(self):
+        self.assertIsNone(self.policy.wip)
+        rec = {'spawn': True, 'reason': 'ok'}
+        self.assertEqual(EH.wip_gate(rec, 'c1', now_ms(), self.policy), rec)
+        self.assertEqual(self.bd_calls(), [])
+
+    def test_a_disabled_table_turns_the_cap_off(self):
+        self.wip(enabled='false')
+        self.assertIsNone(self.policy.wip)
+
+    def test_the_cap_refuses_at_the_configured_count(self):
+        self.wip()
+        self.beads(['c1'] * S.WIP_CAP)
+        d = self.gate()
+        self.assertFalse(d['spawn'])
+        self.assertEqual(d['binding'], 'wip-cap')
+        self.assertIn('(cap %d)' % S.WIP_CAP, d['reason'])
+        self.assertNotIn(', trial', d['reason'])
+
+    def test_below_the_cap_spawns_and_reports_the_count(self):
+        self.wip()
+        self.beads(['c1'] * (S.WIP_CAP - 1))
+        d = self.gate()
+        self.assertTrue(d['spawn'])
+        self.assertEqual((d['wip']['state'], d['wip']['count']), ('ok', S.WIP_CAP - 1))
+
+    def test_actor_prefixes_come_from_the_config(self):
+        first, second = S.WIP_ACTOR_PREFIXES
+        cases = [('%s-crate-coord' % first, True), ('%s-crate-coordinator' % second, True),
+                 ('crate-coord', True), ('other-crate-coord', False), ('%s-other-coord' % first, False)]
+        self.wip()
+        for actor, counted in cases:
+            with self.subTest(actor=actor):
+                self.beads([actor])
+                self.assertEqual(self.gate()['wip']['count'], 1 if counted else 0)
+        self.wip(prefixes=[])
+        self.beads(['%s-crate-coord' % first])
+        self.assertEqual(self.gate()['wip']['count'], 0)
+        self.beads(['crate-coord'])
+        self.assertEqual(self.gate()['wip']['count'], 1)
+
+    def test_a_trial_lapses_after_the_configured_days(self):
+        self.wip(extra='trial_days = %d' % S.WIP_TRIAL_DAYS)
+        state = self.root / 'hstate'
+        state.mkdir()
+        (state / EH.WIP_STAMP).write_text('%d\n' % (now_ms() - (S.WIP_TRIAL_DAYS + 1) * DAY_MS))
+        self.beads(['c1'] * S.WIP_CAP)
+        d = self.gate()
+        self.assertTrue(d['spawn'])
+        self.assertEqual(d['wip'], {'state': 'lapsed', 'cap': S.WIP_CAP})
+        self.assertTrue((state / EH.WIP_LAPSED).exists())
+
+    def test_a_running_trial_still_caps_and_says_so(self):
+        self.wip(extra='trial_days = %d' % S.WIP_TRIAL_DAYS)
+        self.beads(['c1'] * S.WIP_CAP)
+        d = self.gate()
+        self.assertFalse(d['spawn'])
+        self.assertIn('(cap %d, trial)' % S.WIP_CAP, d['reason'])
+        self.assertTrue(d['wip']['trial_start_known'])
+
+    def test_the_tracker_runs_in_the_configured_hub_unless_overridden(self):
+        self.wip()
+        self.gate()
+        self.assertEqual(len(self.bd_calls()), 1)
+        self.assertEqual(os.path.realpath(self.bd_calls()[0]['cwd']), os.path.realpath(self.hub))
+        self.assertEqual(self.bd_calls()[0]['argv'][:2], ['--actor', 'executor-headroom'])
+        other = self.root / 'elsewhere'
+        other.mkdir()
+        with patch.dict(os.environ, {'EXECUTOR_HEADROOM_BD_DIR': str(other)}):
+            self.gate()
+        self.assertEqual(os.path.realpath(self.bd_calls()[1]['cwd']), os.path.realpath(other))
+
+    def test_a_zero_cap_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.use([(TABLE_ANCHOR, '[executors.wip]\nenabled = true\ncap = 0\nactor_prefixes = []\n\n' + TABLE_ANCHOR)])
+
+
+class NeonTests(ToolCase):
+    NEON = ('[executors.provider]\n',
+            '[executors.neon]\nenabled = true\nroute_id = "%s"\n\n[executors.provider]\n' % S.NEON_ROUTE_ID)
+
+    def test_an_unconfigured_route_is_refused(self):
+        self.assertIsNone(self.policy.neon_route_id)
+        allowed, _, detail, _ = EH.pool_allowed('neon', now_ms(), self.policy)
+        self.assertEqual(allowed, 0)
+        self.assertIn('not configured (executors.neon.route_id)', detail)
+
+    def test_the_route_must_be_listed_by_bb(self):
+        self.use([self.NEON])
+        self.assertEqual(self.policy.neon_route_id, S.NEON_ROUTE_ID)
+        self.rules([rule(['provider', 'list'], json.dumps([{'id': 'some-other-route'}]))])
+        allowed, _, detail, _ = EH.pool_allowed('neon', now_ms(), self.policy)
+        self.assertEqual((allowed, detail), (0, 'confined Neon route unavailable'))
+        self.rules([rule(['provider', 'list'], json.dumps([{'id': S.NEON_ROUTE_ID}]))])
+        with patch.object(EH, 'neon_usage_status', return_value=None):
+            allowed, _, detail, _ = EH.pool_allowed('neon', now_ms(), self.policy)
+        self.assertEqual(allowed, 1)
+        self.assertIn('unknown: agy', detail)
+
+    def test_enabling_neon_without_a_route_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.use([('[executors.provider]\n', '[executors.neon]\nenabled = true\n\n[executors.provider]\n')])
+
+
+class SyntheticFixtureTests(unittest.TestCase):
+    def test_the_fixture_matches_the_shared_synthetic_values(self):
+        value = tomllib.loads(FIXTURE)
+        e = value['executors']
+        self.assertEqual((e['per_coordinator_cap'], e['host_ceiling']), (S.PER_COORDINATOR_CAP, S.HOST_CEILING))
+        p = e['provider']
+        self.assertEqual((p['low_headroom_switch'], p['reserve'], p['pace_penalty'], p['stale_seconds']),
+                         (S.LOW_HEADROOM_SWITCH, S.RESERVE, S.PACE_PENALTY, S.STALE_SECONDS))
+        self.assertEqual(tuple((r['floor'], r['allowed'], r['floor_inclusive']) for r in e['ladder']), S.LADDER)
+        q = e['priority']
+        self.assertEqual((q['top_rung'], q['host_ceiling'], q['cpu_pressure_max']),
+                         (S.PRIORITY_TOP_RUNG, S.PRIORITY_HOST_CEILING, S.CPU_PRESSURE_MAX))
+        self.assertEqual(q['top_rung_overrides'], dict([S.TOP_RUNG_OVERRIDE]))
+        self.assertEqual(value['tracker']['hub_dir'], S.HUB_DIR)
+        for absent in ('weekly_rules', 'wip', 'neon', 'codex_boost'):
+            self.assertNotIn(absent, e)
+
+
+class DenyScanTests(unittest.TestCase):
+    TOOL = ROOT / 'tools' / 'deny-scan'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.patterns = self.root / 'patterns.tsv'
+        self.patterns.write_text('synthetic-word\ttext\tzebra-[0-9]+\tsynthetic\n')
+        self.git('init', '-q')
+        self.commit('notes.txt', 'plain text\n', 'Add plain notes')
+
+    def git(self, *args):
+        return subprocess.run(['git', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid',
+                               '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-C', str(self.repo)]
+                              + list(args), capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, name, text, message):
+        (self.repo / name).write_text(text)
+        self.git('add', name)
+        self.git('commit', '-q', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def scan(self, *extra, patterns=None):
+        return subprocess.run([sys.executable, '-B', str(self.TOOL), '--patterns', str(patterns or self.patterns),
+                               '--root', str(self.repo)] + list(extra), capture_output=True, text=True, timeout=60)
+
+    def test_a_clean_tree_exits_zero(self):
+        r = self.scan()
+        self.assertEqual((r.returncode, r.stdout), (0, ''))
+        self.assertIn('clean', r.stderr)
+
+    def test_a_hit_names_the_rule_and_location_but_not_the_text(self):
+        (self.repo / 'notes.txt').write_text('plain text\nzebra-42 here\n')
+        r = self.scan()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, 'synthetic-word notes.txt:2\n')
+        self.assertNotIn('zebra', r.stdout + r.stderr)
+
+    def test_an_untracked_file_is_scanned(self):
+        (self.repo / 'draft.txt').write_text('zebra-7\n')
+        self.assertEqual(self.scan().stdout, 'synthetic-word draft.txt:1\n')
+
+    def test_a_marker_with_a_reason_exempts_only_its_line(self):
+        marker = 'hygiene:%s(synthetic-word) fixture text' % 'allow'
+        (self.repo / 'notes.txt').write_text('zebra-1 %s\nzebra-2\n' % marker)
+        self.assertEqual(self.scan().stdout, 'synthetic-word notes.txt:2\n')
+        bare = 'hygiene:%s(synthetic-word)' % 'allow'
+        (self.repo / 'notes.txt').write_text('zebra-1 %s\n' % bare)
+        self.assertEqual(self.scan().returncode, 1)
+
+    def test_the_range_reports_commit_contents_and_messages(self):
+        base = self.git('rev-parse', 'HEAD')
+        head = self.commit('later.txt', 'zebra-9\n', 'Mention zebra-3')
+        r = self.scan('--range', '%s..%s' % (base, head))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.splitlines(), ['synthetic-word %s:message:1' % head,
+                                                 'synthetic-word %s:later.txt:1' % head])
+        self.assertEqual(self.scan('--range', '%s..%s' % (head, head)).returncode, 0)
+
+    def test_a_bad_pattern_row_exits_two(self):
+        bad = self.root / 'bad.tsv'
+        bad.write_text('only\ttwo\n')
+        r = self.scan(patterns=bad)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, '')
 
 
 class PickTests(ToolCase):
@@ -842,24 +1189,24 @@ class PickTests(ToolCase):
         self.assertEqual(r['reason'], 'codex allows')
 
     def test_claude_when_codex_headroom_is_below_the_switch(self):
-        self.both(0.2, 0.75)
+        self.both(0.2, 1.0 - S.LOW_HEADROOM_SWITCH + 0.0625)
         r = self.pick()
         self.assertEqual(r['provider'], 'claude')
-        self.assertIn('below 30%', r['reason'])
+        self.assertIn('below %d%%' % (S.LOW_HEADROOM_SWITCH * 100), r['reason'])
 
     def test_switch_boundary_and_config(self):
-        self.both(0.2, 0.7)
+        self.both(0.2, 1.0 - S.LOW_HEADROOM_SWITCH)
         self.assertEqual(self.pick()['provider'], 'codex')
-        self.both(0.2, 0.701)
+        self.both(0.2, 1.001 - S.LOW_HEADROOM_SWITCH)
         self.assertEqual(self.pick()['provider'], 'claude')
-        self.use([('low_headroom_switch = 0.30', 'low_headroom_switch = 0.50')])
+        self.use([('low_headroom_switch = %r' % S.LOW_HEADROOM_SWITCH, 'low_headroom_switch = 0.50')])
         self.both(0.2, 0.6)
         r = self.pick()
         self.assertEqual(r['provider'], 'claude')
         self.assertIn('below 50%', r['reason'])
 
     def test_none_when_codex_is_low_and_claude_refuses(self):
-        self.both(0.95, 0.75)
+        self.both(0.95, 1.0 - S.LOW_HEADROOM_SWITCH + 0.0625)
         self.assertEqual(self.pick()['provider'], 'none')
 
     def test_claude_when_codex_refuses(self):
@@ -1098,7 +1445,7 @@ class PolicyLoadTests(ToolCase):
         self.assert_refused(ALEPH_ORCH_CONFIG=str(other))
 
     def test_a_replaced_config_file_is_refused(self):
-        self.config.write_text(self.instance_text([('host_ceiling = 6', 'host_ceiling = 0')]))
+        self.config.write_text(self.instance_text([('host_ceiling = %d' % HC, 'host_ceiling = 0')]))
         with self.assertRaises(ValueError):
             executor_policy.load(self.config)
         self.assert_refused()

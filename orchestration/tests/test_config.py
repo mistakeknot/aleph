@@ -36,9 +36,9 @@ class ConfigTests(unittest.TestCase):
     def test_unknown_and_cross_fields(self):
         for old, new in [(b'presence_window_seconds = 900', b'presence_window_seconds = 1'),
                          (b'reserve = 0.10', b'reserve = 0.20'),
-                         (b'floor = 0.50', b'floor = 0.01'),
-                         (b'allowed = 2', b'allowed = 9'),
-                         (b'host_ceiling = 14', b'host_ceiling = 1'),
+                         (b'floor = 0.60', b'floor = 0.01'),
+                         (b'allowed = 1', b'allowed = 9'),
+                         (b'host_ceiling = 8', b'host_ceiling = 1'),
                          (b'timezone = "America/New_York"', b'timezone = "Invalid/Zone"'),
                          (b'[roles.vizier]', b'[roles.other]'),
                          (b'via = "vizier"', b'via = "anything"'),
