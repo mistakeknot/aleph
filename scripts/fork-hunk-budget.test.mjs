@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./check-fork-hunk-budget.mjs", import.meta.url));
+const recipe = fileURLToPath(new URL("./ci-release-check.sh", import.meta.url));
 const pullRequest = "https://github.com/mistakeknot/aleph/pull/42";
 
 function fixture(t) {
@@ -40,7 +41,7 @@ function fixture(t) {
     assert.ifError(result.error);
     return result;
   };
-  return { base, upstream, git, write, commit, run };
+  return { root, base, upstream, git, write, commit, run };
 }
 
 function linkEvidence(base, head, label = "plugin-move") {
@@ -125,4 +126,51 @@ test("fails closed when the upstream object is unavailable", (t) => {
   const result = run(head, head);
   assert.equal(result.status, 2, result.stderr);
   assert.match(result.stderr, /upstream commit is unavailable/u);
+});
+
+function runRecipe(root, base, head, merge) {
+  const result = spawnSync("bash", [recipe], {
+    cwd: root,
+    env: {
+      ...process.env,
+      CODEX_POOL_AUTH_TOKEN: "",
+      ANTHROPIC_AUTH_TOKEN: "",
+      CI: "true",
+      CI_EVENT: "pull_request",
+      CI_BASE_SHA: base,
+      CI_HEAD_SHA: head,
+      CI_SOURCE_SHA: merge,
+      CI_MERGE_SHA: merge,
+      CI_RECIPE_SHA: head,
+    },
+    encoding: "utf8",
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+function recipeFixture(t) {
+  const repo = fixture(t);
+  mkdirSync(join(repo.root, "scripts"));
+  repo.write("scripts/check-fork-hunk-budget.mjs", readFileSync(script));
+  return { ...repo, head: repo.commit("Candidate with an available budget checker") };
+}
+
+test("the release recipe refuses a PR triple whose merge did not include the measured head", (t) => {
+  const { root, base, head } = recipeFixture(t);
+  const result = runRecipe(root, base, head, head);
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /PR merge parents do not match/u);
+});
+
+test("the release recipe blocks unlinked growth at a correctly bound PR merge", (t) => {
+  const { root, base, head, git } = recipeFixture(t);
+  const merge = git(
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit-tree", `${head}^{tree}`, "-p", base, "-p", head, "-m", "PR merge",
+  );
+  git("switch", "--detach", merge);
+  const result = runRecipe(root, base, head, merge);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /growth requires a linked plugin-move or upstream-api bead/u);
 });
