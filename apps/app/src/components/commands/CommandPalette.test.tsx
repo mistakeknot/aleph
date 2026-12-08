@@ -2465,7 +2465,7 @@ describe("CommandPalette", () => {
       }),
     );
     renderPalette();
-    openPalette();
+    await openPalette();
     await waitFor(() => expect(searchField()).toBeTruthy());
 
     fireEvent.change(searchField(), { target: { value: "AUTA-316" } });
@@ -2735,7 +2735,7 @@ describe("CommandPalette", () => {
       }),
     );
     renderPalette();
-    openPalette();
+    await openPalette();
     await waitFor(() => expect(searchField()).toBeTruthy());
 
     fireEvent.change(searchField(), { target: { value: ">zzzz" } });
@@ -2797,7 +2797,7 @@ describe("CommandPalette", () => {
       }),
     );
     renderPalette();
-    openPalette();
+    await openPalette();
     await waitFor(() => expect(searchField()).toBeTruthy());
 
     fireEvent.change(searchField(), { target: { value: "zeta" } });
