@@ -358,12 +358,12 @@ describe("createThreadSearchWorker", () => {
         providerId: "codex",
         title: "Warmup thread",
       });
-      createThread(db, noopNotifier, {
+      const alpha = createThread(db, noopNotifier, {
         projectId,
         providerId: "codex",
         title: "Alpha slow thread",
       });
-      createThread(db, noopNotifier, {
+      const bravo = createThread(db, noopNotifier, {
         projectId,
         providerId: "codex",
         title: "Bravo skipped thread",
@@ -436,16 +436,18 @@ describe("createThreadSearchWorker", () => {
           thirdPromise,
         ]);
 
-        expect(first.cancelled).toBe(true);
-        expect(first.results).toEqual({
-          active: { total: 0, results: [] },
-          archived: { total: 0, results: [] },
-        });
-        expect(second.cancelled).toBe(true);
-        expect(second.results).toEqual({
-          active: { total: 0, results: [] },
-          archived: { total: 0, results: [] },
-        });
+        // Superseded callers that did not abort fall back to the main
+        // thread, so they still receive their real results.
+        expect(first.cancelled).toBe(false);
+        expect(first.execution).toBe("main");
+        expect(
+          first.results.active.results.map((entry) => entry.thread.id),
+        ).toEqual([alpha.id]);
+        expect(second.cancelled).toBe(false);
+        expect(second.execution).toBe("main");
+        expect(
+          second.results.active.results.map((entry) => entry.thread.id),
+        ).toEqual([bravo.id]);
         expect(third.cancelled).toBe(false);
         expect(third.execution).toBe("worker");
         expect(

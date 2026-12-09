@@ -326,8 +326,10 @@ export function createThreadSearchWorker(
         const failed = inFlight;
         inFlight = null;
         if (!failed.superseded) {
+          // The SQLite error text can quote search terms, so it is not
+          // logged here; the main-thread fallback reports the same error.
           logger.warn(
-            { message: message.message },
+            {},
             "Thread search worker query failed; falling back to main-thread search",
           );
           failed.settle({ kind: "unavailable" });
@@ -549,7 +551,7 @@ export async function searchThreadsOffMainThread(
       ...(args.signal === undefined ? {} : { signal: args.signal }),
       sql: prepared.sql,
     });
-    if (outcome.kind === "cancelled" || args.signal?.aborted) {
+    if (args.signal?.aborted) {
       return {
         cancelled: true,
         execution: "worker",
@@ -557,6 +559,10 @@ export async function searchThreadsOffMainThread(
         stats: baseStats,
       };
     }
+    // A "cancelled" outcome without an aborted signal means a newer search
+    // superseded this one while its caller is still waiting. Like
+    // "unavailable", it falls through to the main-thread search below, so a
+    // caller that is still listening never receives a false empty result.
     if (outcome.kind === "rows") {
       let stats: ThreadSearchStats = baseStats;
       const results = searchThreadsWithPendingInteractionState(db, {

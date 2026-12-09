@@ -207,7 +207,7 @@ describe("executeThreadSearch telemetry and execution", () => {
     }
   });
 
-  it("serves thread search asynchronously and returns empty results when superseded", async () => {
+  it("serves thread search asynchronously and answers superseded searches on the main thread", async () => {
     await withTestHarness(async (harness) => {
       const projectId = seedProject(harness.db);
       const thread = createThread(harness.db, noopNotifier, {
@@ -227,23 +227,20 @@ describe("executeThreadSearch telemetry and execution", () => {
         thread.id,
       ]);
 
-      const cancellingWorker: ThreadSearchWorker = {
+      const supersedingWorker: ThreadSearchWorker = {
         query: () => Promise.resolve({ kind: "cancelled" }),
         stop: () => Promise.resolve(),
       };
       const originalWorker = harness.deps.threadSearchWorker;
-      harness.deps.threadSearchWorker = cancellingWorker;
+      harness.deps.threadSearchWorker = supersedingWorker;
       try {
-        const cancelledResponse = await harness.app.request(
+        const supersededResponse = await harness.app.request(
           `${searchPath}?query=${encodeURIComponent("async route")}`,
         );
-        expect(cancelledResponse.status).toBe(200);
-        const cancelledBody =
-          (await cancelledResponse.json()) as ThreadSearchResponse;
-        expect(cancelledBody).toEqual({
-          active: { total: 0, results: [] },
-          archived: { total: 0, results: [] },
-        });
+        expect(supersededResponse.status).toBe(200);
+        const supersededBody =
+          (await supersededResponse.json()) as ThreadSearchResponse;
+        expect(supersededBody).toEqual(okBody);
       } finally {
         harness.deps.threadSearchWorker = originalWorker;
       }
