@@ -1,4 +1,10 @@
-import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -23,6 +29,7 @@ import {
   createThreadSearchWorker,
   safeThreadSearchErrorCode,
   searchThreadsOffMainThread,
+  ThreadSearchQueryError,
   type ThreadSearchQueryOutcome,
   type ThreadSearchWorker,
   type ThreadSearchWorkerLogger,
@@ -80,6 +87,15 @@ const scriptedWorkerSource = String.raw`
     if (delayMs > 0) Atomics.wait(waitBuffer, 0, 0, delayMs);
     if (label === "crash") process.exit(1);
     if (label === "hang") return;
+    if (label.startsWith("fail:")) {
+      parentPort.postMessage({
+        type: "error",
+        id: message.id,
+        code: label.slice(5),
+        message: "no such column: secretneedle",
+      });
+      return;
+    }
     count += 1;
     parentPort.postMessage({
       type: "result",
@@ -119,6 +135,75 @@ async function expectRows(
     kind: "rows",
     rows: [{ label, count }],
   });
+}
+
+const handshakeWorkerSource = String.raw`
+  "use strict";
+  const { existsSync, writeFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const { parentPort } = require("node:worker_threads");
+  const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+  let count = 0;
+  parentPort.on("message", (message) => {
+    if (message.type === "stop") {
+      parentPort.close();
+      return;
+    }
+    if (message.type !== "query") return;
+    const [label, dir] = message.params;
+    if (label === "hold") {
+      writeFileSync(join(dir, "started"), "");
+      while (!existsSync(join(dir, "release"))) {
+        Atomics.wait(waitBuffer, 0, 0, 5);
+      }
+    }
+    count += 1;
+    parentPort.postMessage({
+      type: "result",
+      id: message.id,
+      rows: [{ label, count }],
+    });
+  });
+  parentPort.postMessage({ type: "ready" });
+`;
+
+const nativeBlockWorkerSource = String.raw`
+  "use strict";
+  const { execFileSync } = require("node:child_process");
+  const { parentPort } = require("node:worker_threads");
+  parentPort.on("message", (message) => {
+    if (message.type !== "query") return;
+    execFileSync(process.execPath, ["-e", "setTimeout(() => {}, 3000)"]);
+    parentPort.postMessage({ type: "result", id: message.id, rows: [] });
+  });
+  parentPort.postMessage({ type: "ready" });
+`;
+
+const failingSearchWorkerSource = String.raw`
+  "use strict";
+  const { parentPort } = require("node:worker_threads");
+  parentPort.on("message", (message) => {
+    if (message.type === "stop") {
+      parentPort.close();
+      return;
+    }
+    if (message.type !== "query") return;
+    parentPort.postMessage({
+      type: "error",
+      id: message.id,
+      code: "SQLITE_CORRUPT",
+      message: "database disk image is malformed near secretneedle",
+    });
+  });
+  parentPort.postMessage({ type: "ready" });
+`;
+
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error("worker never started");
+    await delay(5);
+  }
 }
 
 function setupInMemoryDatabase(): { db: DbConnection; projectId: string } {
@@ -516,6 +601,127 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
+  it("keeps a shared search running for the caller that stays when another caller aborts", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const dir = mkdtempSync(join(tmpdir(), "bb-thread-search-handshake-"));
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        workerSource: handshakeWorkerSource,
+      });
+      const ask = (
+        label: string,
+        signal?: AbortSignal,
+      ): Promise<ThreadSearchQueryOutcome<ScriptedRow>> =>
+        worker.query<ScriptedRow>({
+          database: db.$client,
+          params: [label, dir],
+          ...(signal === undefined ? {} : { signal }),
+          sql: "handshake",
+        });
+      try {
+        await expectRows(ask("warmup"), "warmup", 1);
+        const controller = new AbortController();
+        const leaving = ask("hold", controller.signal);
+        const staying = ask("hold");
+        const next = ask("next");
+        const nextAgain = ask("next");
+        await waitForFile(join(dir, "started"));
+
+        controller.abort();
+        await expect(leaving).resolves.toEqual({ kind: "cancelled" });
+        writeFileSync(join(dir, "release"), "");
+
+        await expectRows(staying, "hold", 2);
+        await expectRows(next, "next", 3);
+        await expectRows(nextAgain, "next", 3);
+        await expectRows(ask("after"), "after", 4);
+      } finally {
+        await worker.stop();
+        rmSync(dir, { force: true, recursive: true });
+      }
+    });
+  });
+
+  it("answers a failed query with its error code only and contention with busy", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const logger = new CapturingLogger();
+      const worker = createThreadSearchWorker({
+        logger,
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        await expect(
+          scripted(worker, db, "fail:SQLITE_ERROR", 0),
+        ).resolves.toEqual({ kind: "failed", errorCode: "SQLITE_ERROR" });
+        await expect(
+          scripted(worker, db, "fail:not a code secretneedle", 0),
+        ).resolves.toEqual({ kind: "failed", errorCode: null });
+        await expect(
+          scripted(worker, db, "fail:SQLITE_BUSY", 0),
+        ).resolves.toEqual({ kind: "busy" });
+        await expect(
+          scripted(worker, db, "fail:SQLITE_LOCKED_SHAREDCACHE", 0),
+        ).resolves.toEqual({ kind: "busy" });
+        await expectRows(scripted(worker, db, "after", 0), "after", 2);
+        expect(JSON.stringify(logger.warnings)).not.toContain("secretneedle");
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("raises a failed worker query instead of rerunning it on the main thread", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Failing needle thread",
+      });
+      const logger = new CapturingLogger();
+      const worker = createThreadSearchWorker({
+        logger,
+        workerSource: failingSearchWorkerSource,
+      });
+      try {
+        const search = searchThreadsOffMainThread(db, {
+          query: "failing needle",
+          limitPerGroup: 20,
+          worker,
+        });
+        await expect(search).rejects.toBeInstanceOf(ThreadSearchQueryError);
+        await expect(search).rejects.toMatchObject({
+          code: "SQLITE_CORRUPT",
+          message: "Thread search query failed",
+        });
+        expect(JSON.stringify(logger.warnings)).not.toContain("secretneedle");
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("stops within the deadline when the worker is stuck in a native call", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        stopTimeoutMs: 100,
+        workerSource: nativeBlockWorkerSource,
+      });
+      const stuck = worker.query({
+        database: db.$client,
+        params: [],
+        sql: "stuck",
+      });
+      await delay(200);
+
+      const startedAt = Date.now();
+      await worker.stop();
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      await expect(stuck).resolves.toEqual({ kind: "shutdown" });
+    });
+  });
+
   it("answers running and waiting searches with unavailable when the worker exits", async () => {
     await withFileDatabase(async ({ db }) => {
       const logger = new CapturingLogger();
@@ -628,7 +834,7 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
-  it("drops worker rows for threads archived or deleted after the worker read them", async () => {
+  it("drops worker rows for threads archived, deleted or hidden after the worker read them", async () => {
     await withFileDatabase(async ({ db, projectId }) => {
       const kept = createThread(db, noopNotifier, {
         projectId,
@@ -645,6 +851,11 @@ describe("createThreadSearchWorker", () => {
         providerId: "codex",
         title: "Snapshot needle deleted",
       });
+      const hidden = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Snapshot needle hidden",
+      });
       const prepared = prepareThreadSearchQuery({
         limitPerGroup: 20,
         query: "snapshot needle",
@@ -656,6 +867,9 @@ describe("createThreadSearchWorker", () => {
 
       archiveThread(db, noopNotifier, archived.id);
       deleteThread(db, noopNotifier, deleted.id);
+      db.$client
+        .prepare("UPDATE threads SET visibility = 'hidden' WHERE id = ?")
+        .run(hidden.id);
 
       const results = searchThreadsWithPendingInteractionState(db, {
         limitPerGroup: 20,

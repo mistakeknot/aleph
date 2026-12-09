@@ -76,7 +76,10 @@ import { handleThreadOwnershipChange } from "../../services/threads/thread-owner
 import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
 import { applyThreadSessionOptionPatch } from "../../services/threads/thread-session-options.js";
 import { emitPluginThreadDeleted } from "../../services/plugins/plugin-thread-events.js";
-import { executeThreadSearch } from "../../services/threads/thread-search.js";
+import {
+  executeThreadSearch,
+  threadSearchFailure,
+} from "../../services/threads/thread-search.js";
 
 function parseThreadIncludes(query: ThreadGetQuery): Set<ThreadIncludeOption> {
   const includes = new Set<ThreadIncludeOption>();
@@ -375,9 +378,13 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
         archived: { total: 0, results: [] },
       } satisfies ThreadSearchResponse);
     }
-    return context.json(
-      buildThreadSearchResponse(deps, search.results) satisfies ThreadSearchResponse,
-    );
+    let response: ThreadSearchResponse;
+    try {
+      response = buildThreadSearchResponse(deps, search.results);
+    } catch (error) {
+      throw threadSearchFailure(deps, error);
+    }
+    return context.json(response);
   });
 
   post(routes.recordSearchSelection, (context, payload) => {

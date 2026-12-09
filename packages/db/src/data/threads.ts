@@ -305,7 +305,10 @@ export function upsertThreadSearchSegments(
 
 export function upsertThreadSearchSegmentBatch(
   db: ThreadWriteConnection,
-  args: { segments: readonly UpsertThreadSearchSegmentInput[]; updatedAt: number },
+  args: {
+    segments: readonly UpsertThreadSearchSegmentInput[];
+    updatedAt: number;
+  },
 ): void {
   const segments = args.segments.flatMap((segment) => {
     const text = capThreadSearchSegmentText(
@@ -990,7 +993,7 @@ function normalizeThreadSearchHighlightText(text: string): {
   const originalStarts: number[] = [];
   const originalEnds: number[] = [];
 
-  for (let index = 0; index < text.length; ) {
+  for (let index = 0; index < text.length;) {
     const codePoint = text.codePointAt(index);
     if (codePoint === undefined) {
       break;
@@ -1475,7 +1478,8 @@ function hydrateThreadSearchGroup(
     }
     if (
       args.archived !== undefined &&
-      (thread.archivedAt !== null) !== args.archived
+      ((thread.archivedAt !== null) !== args.archived ||
+        thread.visibility !== "visible")
     ) {
       dropped += 1;
       continue;

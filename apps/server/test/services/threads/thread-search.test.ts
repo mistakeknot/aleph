@@ -18,14 +18,25 @@ import {
   publicApiRoutes,
   type ThreadSearchResponse,
 } from "@bb/server-contract";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   executeThreadSearch,
   SLOW_THREAD_SEARCH_LOG_THRESHOLD_MS,
   type SlowThreadSearchLogFields,
+  threadSearchFailure,
 } from "../../../src/services/threads/thread-search.js";
 import type { ServerLogger } from "../../../src/types.js";
-import { withTestHarness } from "../../helpers/test-app.js";
+import { testLogger, withTestHarness } from "../../helpers/test-app.js";
+
+function failingDatabase(): DbConnection {
+  return new Proxy({} as DbConnection, {
+    get() {
+      throw Object.assign(new Error("disk I/O error reading secretneedle"), {
+        code: "SQLITE_IOERR",
+      });
+    },
+  });
+}
 
 interface CapturedInfoLog {
   fields: SlowThreadSearchLogFields;
@@ -258,6 +269,143 @@ describe("executeThreadSearch telemetry and execution", () => {
         harness.deps.threadSearchWorker = originalWorker;
       }
     });
+  });
+
+  it("answers a failed worker query with the fixed 500 and no main-thread rerun", async () => {
+    await withTestHarness(async (harness) => {
+      const searchPath = `/api/v1${publicApiRoutes.threads.search.path}`;
+      const searchUrl = `${searchPath}?query=${encodeURIComponent("failed query")}`;
+      const originalWorker = harness.deps.threadSearchWorker;
+      let queries = 0;
+      try {
+        harness.deps.threadSearchWorker = {
+          query: () => {
+            queries += 1;
+            return Promise.resolve({
+              kind: "failed",
+              errorCode: "SQLITE_CORRUPT",
+            });
+          },
+          stop: () => Promise.resolve(),
+        } satisfies ThreadSearchWorker;
+        const response = await harness.app.request(searchUrl);
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({
+          code: "thread_search_failed",
+        });
+        expect(queries).toBe(1);
+      } finally {
+        harness.deps.threadSearchWorker = originalWorker;
+      }
+    });
+  });
+
+  it("logs only an error code when the learned lookup or the response builder fails", async () => {
+    await withTestHarness(async (harness) => {
+      const projectId = seedProject(harness.db);
+      createThread(harness.db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Builder failure needle",
+      });
+      const searchPath = `/api/v1${publicApiRoutes.threads.search.path}`;
+      const searchUrl = `${searchPath}?query=${encodeURIComponent("builder failure")}`;
+      const warnLogs: { fields: unknown; message: string }[] = [];
+      const capturing = {
+        debug(): void {},
+        error(fields: unknown, message?: string): void {
+          warnLogs.push({ fields, message: message ?? "" });
+        },
+        info(): void {},
+        warn(fields: unknown, message?: string): void {
+          warnLogs.push({ fields, message: message ?? "" });
+        },
+      } as unknown as ServerLogger;
+      const sharedError = vi.spyOn(testLogger, "error");
+      const sharedWarn = vi.spyOn(testLogger, "warn");
+      const originalDb = harness.deps.db;
+      const originalLogger = harness.deps.logger;
+      const originalWorker = harness.deps.threadSearchWorker;
+      try {
+        harness.deps.logger = capturing;
+
+        harness.deps.db = failingDatabase();
+        const lookupResponse = await harness.app.request(searchUrl);
+        harness.deps.db = originalDb;
+        expect(lookupResponse.status).toBe(500);
+        const lookupBody = await lookupResponse.text();
+        expect(JSON.parse(lookupBody)).toMatchObject({
+          code: "thread_search_failed",
+        });
+
+        harness.deps.threadSearchWorker = {
+          query: <Row>(args: {
+            database: {
+              prepare(sql: string): { all(...params: unknown[]): unknown[] };
+            };
+            params: readonly unknown[];
+            sql: string;
+          }) => {
+            const rows = args.database
+              .prepare(args.sql)
+              .all(...args.params) as Row[];
+            harness.deps.db = failingDatabase();
+            return Promise.resolve({ kind: "rows" as const, rows });
+          },
+          stop: () => Promise.resolve(),
+        } as ThreadSearchWorker;
+        const builderResponse = await harness.app.request(searchUrl);
+        harness.deps.db = originalDb;
+        expect(builderResponse.status).toBe(500);
+        const builderBody = await builderResponse.text();
+        expect(JSON.parse(builderBody)).toMatchObject({
+          code: "thread_search_failed",
+        });
+
+        expect(warnLogs).toEqual([
+          {
+            fields: { errorCode: "SQLITE_IOERR" },
+            message: "Thread search failed",
+          },
+          {
+            fields: { errorCode: "SQLITE_IOERR" },
+            message: "Thread search failed",
+          },
+        ]);
+        const everything = JSON.stringify([
+          warnLogs,
+          sharedError.mock.calls,
+          sharedWarn.mock.calls,
+          lookupBody,
+          builderBody,
+        ]);
+        expect(everything).not.toContain("secretneedle");
+      } finally {
+        harness.deps.db = originalDb;
+        harness.deps.logger = originalLogger;
+        harness.deps.threadSearchWorker = originalWorker;
+        sharedError.mockRestore();
+        sharedWarn.mockRestore();
+      }
+    });
+  });
+
+  it("maps transient SQLite contention to a retryable 503", () => {
+    const warnLogs: unknown[] = [];
+    const logger = {
+      warn(fields: unknown): void {
+        warnLogs.push(fields);
+      },
+    } as unknown as ServerLogger;
+    const busy = threadSearchFailure(
+      { logger },
+      Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }),
+    );
+    expect(busy).toMatchObject({
+      body: { code: "thread_search_busy", retryable: true },
+      status: 503,
+    });
+    expect(warnLogs).toEqual([{ errorCode: "SQLITE_BUSY" }]);
   });
 
   it("logs only a fixed-pattern error code when a search fails", async () => {

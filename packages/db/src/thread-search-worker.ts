@@ -21,8 +21,10 @@ const threadSearchWorkerSource = String.raw`
 const { parentPort, workerData } = require("node:worker_threads");
 const Database = require(workerData.driverPath);
 
-function errorMessage(error) {
-  return error instanceof Error ? error.message : String(error);
+function errorCode(error) {
+  return error !== null && typeof error === "object" && typeof error.code === "string"
+    ? error.code
+    : null;
 }
 
 let database = null;
@@ -35,7 +37,7 @@ try {
 } catch (error) {
   parentPort.postMessage({
     type: "init_failed",
-    message: errorMessage(error),
+    code: errorCode(error),
   });
   parentPort.close();
 }
@@ -51,7 +53,7 @@ if (database !== null) {
           parentPort.postMessage({
             type: "error",
             id: message.id,
-            message: errorMessage(error),
+            code: errorCode(error),
           });
         }
         return;
@@ -79,6 +81,7 @@ export type ThreadSearchQueryOutcome<TRow> =
   | { kind: "rows"; rows: TRow[] }
   | { kind: "busy" }
   | { kind: "cancelled" }
+  | { kind: "failed"; errorCode: string | null }
   | { kind: "shutdown" }
   | { kind: "unavailable" };
 
@@ -101,6 +104,7 @@ export interface CreateThreadSearchWorkerArgs {
   logger: ThreadSearchWorkerLogger;
   maxQueued?: number;
   restartDelayMs?: number;
+  stopTimeoutMs?: number;
   workerSource?: string;
 }
 
@@ -122,9 +126,9 @@ export interface SearchThreadsOffMainThreadResult {
 
 type ThreadSearchWorkerMessage =
   | { type: "ready" }
-  | { type: "init_failed"; message: string }
+  | { type: "init_failed"; code: string | null }
   | { type: "result"; id: number; rows: unknown[] }
-  | { type: "error"; id: number; message: string };
+  | { type: "error"; id: number; code: string | null };
 
 interface QueryWaiter {
   cleanupAbort: () => void;
@@ -150,6 +154,29 @@ export function safeThreadSearchErrorCode(error: unknown): string | null {
   return typeof code === "string" && SAFE_ERROR_CODE.test(code) ? code : null;
 }
 
+function safeErrorCodeValue(value: unknown): string | null {
+  return typeof value === "string" && SAFE_ERROR_CODE.test(value)
+    ? value
+    : null;
+}
+
+export function isTransientThreadSearchErrorCode(code: string | null): boolean {
+  return (
+    code !== null &&
+    (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"))
+  );
+}
+
+export class ThreadSearchQueryError extends Error {
+  readonly code: string | null;
+
+  constructor(code: string | null) {
+    super("Thread search query failed");
+    this.name = "ThreadSearchQueryError";
+    this.code = code;
+  }
+}
+
 function hasNumber<TKey extends string>(
   value: object,
   key: TKey,
@@ -165,9 +192,10 @@ function parseWorkerMessage(value: unknown): ThreadSearchWorkerMessage | null {
     case "ready":
       return { type: "ready" };
     case "init_failed":
-      return "message" in value && typeof value.message === "string"
-        ? { type: "init_failed", message: value.message }
-        : null;
+      return {
+        type: "init_failed",
+        code: "code" in value ? safeErrorCodeValue(value.code) : null,
+      };
     case "result":
       return hasNumber(value, "id") &&
         "rows" in value &&
@@ -175,10 +203,12 @@ function parseWorkerMessage(value: unknown): ThreadSearchWorkerMessage | null {
         ? { type: "result", id: value.id, rows: value.rows }
         : null;
     case "error":
-      return hasNumber(value, "id") &&
-        "message" in value &&
-        typeof value.message === "string"
-        ? { type: "error", id: value.id, message: value.message }
+      return hasNumber(value, "id")
+        ? {
+            type: "error",
+            id: value.id,
+            code: "code" in value ? safeErrorCodeValue(value.code) : null,
+          }
         : null;
     default:
       return null;
@@ -219,6 +249,10 @@ export function createThreadSearchWorker(
     Math.trunc(args.restartDelayMs ?? THREAD_SEARCH_WORKER_RESTART_DELAY_MS),
   );
   const workerSource = args.workerSource ?? threadSearchWorkerSource;
+  const stopTimeoutMs = Math.max(
+    0,
+    Math.trunc(args.stopTimeoutMs ?? THREAD_SEARCH_WORKER_STOP_TIMEOUT_MS),
+  );
 
   let worker: Worker | null = null;
   let workerPath: string | null = null;
@@ -343,13 +377,12 @@ export function createThreadSearchWorker(
         if (inFlight === null || inFlight.id !== message.id) return;
         const failed = inFlight;
         inFlight = null;
-        if (failed.waiters.size > 0) {
-          logger.warn(
-            {},
-            "Thread search worker query failed; falling back to main-thread search",
-          );
-        }
-        settleEntry(failed, { kind: "unavailable" });
+        settleEntry(
+          failed,
+          isTransientThreadSearchErrorCode(message.code)
+            ? { kind: "busy" }
+            : { kind: "failed", errorCode: message.code },
+        );
         promoteWaiting();
         return;
       }
@@ -506,11 +539,15 @@ export function createThreadSearchWorker(
           current.once("exit", () => settle()),
         );
         current.postMessage({ type: "stop" });
-        const timeout = setTimeout(
-          () => void current.terminate(),
-          THREAD_SEARCH_WORKER_STOP_TIMEOUT_MS,
-        );
-        await exited;
+        let timeout: NodeJS.Timeout | undefined;
+        const deadline = new Promise<void>((settle) => {
+          timeout = setTimeout(() => {
+            current.unref();
+            void current.terminate();
+            settle();
+          }, stopTimeoutMs);
+        });
+        await Promise.race([exited, deadline]);
         clearTimeout(timeout);
       })();
       return stopping;
@@ -577,6 +614,9 @@ export async function searchThreadsOffMainThread(
     }
     if (outcome.kind === "busy" || outcome.kind === "shutdown") {
       return notAnswered("worker", outcome.kind);
+    }
+    if (outcome.kind === "failed") {
+      throw new ThreadSearchQueryError(outcome.errorCode);
     }
     if (outcome.kind === "rows") {
       let stats: ThreadSearchStats = baseStats;

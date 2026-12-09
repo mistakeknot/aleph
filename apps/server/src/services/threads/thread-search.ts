@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import {
+  isTransientThreadSearchErrorCode,
   listLearnedThreadMatches,
   normalizeThreadSearchLearnedQuery,
   safeThreadSearchErrorCode,
@@ -37,6 +38,23 @@ export type ThreadSearchDeps = Pick<
   "db" | "logger" | "threadSearchWorker"
 >;
 
+export function threadSearchFailure(
+  deps: Pick<AppDeps, "logger">,
+  error: unknown,
+): ApiError {
+  const errorCode = safeThreadSearchErrorCode(error);
+  deps.logger.warn({ errorCode }, "Thread search failed");
+  if (isTransientThreadSearchErrorCode(errorCode)) {
+    return new ApiError(
+      503,
+      "thread_search_busy",
+      "Thread search is busy; retry shortly",
+      { retryable: true },
+    );
+  }
+  return new ApiError(500, "thread_search_failed", "Thread search failed");
+}
+
 function roundDurationMs(durationMs: number): number {
   return Math.round(durationMs * 10) / 10;
 }
@@ -50,13 +68,12 @@ export async function executeThreadSearch(
     args.slowThresholdMs ?? SLOW_THREAD_SEARCH_LOG_THRESHOLD_MS;
   const startedAt = clock();
 
-  const learnedThreadIds = listLearnedThreadMatches(deps.db, {
-    queryPrefix: normalizeThreadSearchLearnedQuery(args.query),
-    now: Date.now(),
-  }).map((match) => match.threadId);
-
   let search: SearchThreadsOffMainThreadResult;
   try {
+    const learnedThreadIds = listLearnedThreadMatches(deps.db, {
+      queryPrefix: normalizeThreadSearchLearnedQuery(args.query),
+      now: Date.now(),
+    }).map((match) => match.threadId);
     search = await searchThreadsOffMainThread(deps.db, {
       learnedThreadIds,
       limitPerGroup: args.limitPerGroup,
@@ -67,11 +84,7 @@ export async function executeThreadSearch(
         : { worker: deps.threadSearchWorker }),
     });
   } catch (error) {
-    deps.logger.warn(
-      { errorCode: safeThreadSearchErrorCode(error) },
-      "Thread search failed",
-    );
-    throw new ApiError(500, "thread_search_failed", "Thread search failed");
+    throw threadSearchFailure(deps, error);
   }
 
   if (search.rejected !== null) {
