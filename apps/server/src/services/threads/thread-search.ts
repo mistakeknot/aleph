@@ -2,10 +2,12 @@ import { performance } from "node:perf_hooks";
 import {
   listLearnedThreadMatches,
   normalizeThreadSearchLearnedQuery,
+  safeThreadSearchErrorCode,
   searchThreadsOffMainThread,
   type SearchThreadsOffMainThreadResult,
   type ThreadSearchExecutionPath,
 } from "@bb/db";
+import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
 
 export const SLOW_THREAD_SEARCH_LOG_THRESHOLD_MS = 250;
@@ -53,15 +55,39 @@ export async function executeThreadSearch(
     now: Date.now(),
   }).map((match) => match.threadId);
 
-  const search = await searchThreadsOffMainThread(deps.db, {
-    learnedThreadIds,
-    limitPerGroup: args.limitPerGroup,
-    query: args.query,
-    ...(args.signal === undefined ? {} : { signal: args.signal }),
-    ...(deps.threadSearchWorker === undefined
-      ? {}
-      : { worker: deps.threadSearchWorker }),
-  });
+  let search: SearchThreadsOffMainThreadResult;
+  try {
+    search = await searchThreadsOffMainThread(deps.db, {
+      learnedThreadIds,
+      limitPerGroup: args.limitPerGroup,
+      query: args.query,
+      ...(args.signal === undefined ? {} : { signal: args.signal }),
+      ...(deps.threadSearchWorker === undefined
+        ? {}
+        : { worker: deps.threadSearchWorker }),
+    });
+  } catch (error) {
+    // SQLite error text can quote the search terms, so neither this log nor
+    // the error response carries it; only a fixed-pattern error code does.
+    deps.logger.warn(
+      { errorCode: safeThreadSearchErrorCode(error) },
+      "Thread search failed",
+    );
+    throw new ApiError(500, "thread_search_failed", "Thread search failed");
+  }
+
+  if (search.rejected !== null) {
+    throw new ApiError(
+      503,
+      search.rejected === "busy"
+        ? "thread_search_busy"
+        : "server_shutting_down",
+      search.rejected === "busy"
+        ? "Thread search is busy; retry shortly"
+        : "Server is shutting down; retry shortly",
+      { retryable: true },
+    );
+  }
 
   const durationMs = clock() - startedAt;
   if (!search.cancelled && durationMs >= thresholdMs) {

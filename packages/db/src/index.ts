@@ -22,7 +22,9 @@ export type {
 } from "./wal-checkpointer.js";
 export {
   createThreadSearchWorker,
+  safeThreadSearchErrorCode,
   searchThreadsOffMainThread,
+  THREAD_SEARCH_WORKER_MAX_QUEUED,
   THREAD_SEARCH_WORKER_RESTART_DELAY_MS,
 } from "./thread-search-worker.js";
 export type {

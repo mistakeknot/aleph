@@ -9,8 +9,11 @@ import { createProject } from "../src/data/projects.js";
 import {
   archiveThread,
   createThread,
+  deleteThread,
   pinThread,
+  prepareThreadSearchQuery,
   searchThreadsWithPendingInteractionState,
+  type ThreadSearchMatchRow,
   upsertThreadSearchSegments,
 } from "../src/data/threads.js";
 import { migrate } from "../src/migrate.js";
@@ -18,7 +21,10 @@ import { noopNotifier } from "../src/notifier.js";
 import { createMigratedConnection } from "../src/testing.js";
 import {
   createThreadSearchWorker,
+  safeThreadSearchErrorCode,
   searchThreadsOffMainThread,
+  type ThreadSearchQueryOutcome,
+  type ThreadSearchWorker,
   type ThreadSearchWorkerLogger,
 } from "../src/thread-search-worker.js";
 
@@ -57,6 +63,66 @@ async function withFileDatabase(
     if (db.$client.open) db.$client.close();
     rmSync(dir, { force: true, recursive: true });
   }
+}
+
+/**
+ * A worker that answers each query with its label and a running query count.
+ * params: [label, delayMs]. Label "hang" never answers; "crash" exits.
+ */
+const scriptedWorkerSource = String.raw`
+  "use strict";
+  const { parentPort } = require("node:worker_threads");
+  const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+  let count = 0;
+  parentPort.on("message", (message) => {
+    if (message.type === "stop") {
+      parentPort.close();
+      return;
+    }
+    if (message.type !== "query") return;
+    const [label, delayMs] = message.params;
+    if (delayMs > 0) Atomics.wait(waitBuffer, 0, 0, delayMs);
+    if (label === "crash") process.exit(1);
+    if (label === "hang") return;
+    count += 1;
+    parentPort.postMessage({
+      type: "result",
+      id: message.id,
+      rows: [{ label, count }],
+    });
+  });
+  parentPort.postMessage({ type: "ready" });
+`;
+
+interface ScriptedRow {
+  count: number;
+  label: string;
+}
+
+function scripted(
+  worker: ThreadSearchWorker,
+  db: DbConnection,
+  label: string,
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<ThreadSearchQueryOutcome<ScriptedRow>> {
+  return worker.query<ScriptedRow>({
+    database: db.$client,
+    params: [label, delayMs],
+    ...(signal === undefined ? {} : { signal }),
+    sql: "scripted",
+  });
+}
+
+async function expectRows(
+  outcome: Promise<ThreadSearchQueryOutcome<ScriptedRow>>,
+  label: string,
+  count: number,
+): Promise<void> {
+  await expect(outcome).resolves.toEqual({
+    kind: "rows",
+    rows: [{ label, count }],
+  });
 }
 
 function setupInMemoryDatabase(): { db: DbConnection; projectId: string } {
@@ -351,115 +417,267 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
-  it("keeps at most one query in flight and cancels stale searches in favour of the newest", async () => {
-    await withFileDatabase(async ({ db, projectId }) => {
-      createThread(db, noopNotifier, {
-        projectId,
-        providerId: "codex",
-        title: "Warmup thread",
-      });
-      const alpha = createThread(db, noopNotifier, {
-        projectId,
-        providerId: "codex",
-        title: "Alpha slow thread",
-      });
-      const bravo = createThread(db, noopNotifier, {
-        projectId,
-        providerId: "codex",
-        title: "Bravo skipped thread",
-      });
-      const charlie = createThread(db, noopNotifier, {
-        projectId,
-        providerId: "codex",
-        title: "Charlie newest thread",
-      });
-
-      const logger = new CapturingLogger();
+  it("serves waiting searches in order and shares one query between identical searches", async () => {
+    await withFileDatabase(async ({ db }) => {
       const worker = createThreadSearchWorker({
-        logger,
-        workerSource: String.raw`
-          "use strict";
-          const { parentPort, workerData } = require("node:worker_threads");
-          const Database = require(workerData.driverPath);
-          const database = new Database(workerData.path, {
-            readonly: true,
-            fileMustExist: true,
-          });
-          database.pragma("busy_timeout = " + workerData.busyTimeoutMs);
-          const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
-          parentPort.on("message", (message) => {
-            if (message.type === "stop") {
-              try { database.close(); } catch {}
-              parentPort.close();
-              return;
-            }
-            if (message.type === "query") {
-              if (message.params.some((param) => typeof param === "string" && param.includes("alpha"))) {
-                Atomics.wait(waitBuffer, 0, 0, 150);
-              }
-              const rows = database.prepare(message.sql).all(...message.params);
-              parentPort.postMessage({ type: "result", id: message.id, rows });
-            }
-          });
-          parentPort.postMessage({ type: "ready" });
-        `,
+        logger: new CapturingLogger(),
+        workerSource: scriptedWorkerSource,
       });
       try {
-        // Ensure the worker is ready before firing concurrent searches.
-        const warmup = await searchThreadsOffMainThread(db, {
-          query: "warmup",
-          limitPerGroup: 20,
-          worker,
-        });
-        expect(warmup.execution).toBe("worker");
-
-        const firstPromise = searchThreadsOffMainThread(db, {
-          query: "alpha",
-          limitPerGroup: 20,
-          worker,
-        });
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const first = scripted(worker, db, "first", 100);
         await delay(20);
-        const secondPromise = searchThreadsOffMainThread(db, {
-          query: "bravo",
-          limitPerGroup: 20,
-          worker,
-        });
-        const thirdPromise = searchThreadsOffMainThread(db, {
-          query: "charlie",
-          limitPerGroup: 20,
-          worker,
-        });
+        const second = scripted(worker, db, "second", 0);
+        const secondAgain = scripted(worker, db, "second", 0);
+        const third = scripted(worker, db, "third", 0);
 
-        const [first, second, third] = await Promise.all([
-          firstPromise,
-          secondPromise,
-          thirdPromise,
-        ]);
-
-        // Superseded callers that did not abort fall back to the main
-        // thread, so they still receive their real results.
-        expect(first.cancelled).toBe(false);
-        expect(first.execution).toBe("main");
-        expect(
-          first.results.active.results.map((entry) => entry.thread.id),
-        ).toEqual([alpha.id]);
-        expect(second.cancelled).toBe(false);
-        expect(second.execution).toBe("main");
-        expect(
-          second.results.active.results.map((entry) => entry.thread.id),
-        ).toEqual([bravo.id]);
-        expect(third.cancelled).toBe(false);
-        expect(third.execution).toBe("worker");
-        expect(
-          third.results.active.results.map((entry) => entry.thread.id),
-        ).toEqual([charlie.id]);
+        await expectRows(first, "first", 2);
+        await expectRows(second, "second", 3);
+        await expectRows(secondAgain, "second", 3);
+        await expectRows(third, "third", 4);
       } finally {
         await worker.stop();
       }
     });
   });
 
-  it("cancels a search when its AbortSignal aborts", async () => {
+  it("answers busy when every waiting slot is taken", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        maxQueued: 1,
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const running = scripted(worker, db, "running", 100);
+        await delay(20);
+        const waiting = scripted(worker, db, "waiting", 0);
+        await expect(scripted(worker, db, "overflow", 0)).resolves.toEqual({
+          kind: "busy",
+        });
+        // An identical search joins the waiting one instead of taking a slot.
+        const waitingAgain = scripted(worker, db, "waiting", 0);
+
+        await expectRows(running, "running", 2);
+        await expectRows(waiting, "waiting", 3);
+        await expectRows(waitingAgain, "waiting", 3);
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("drops a waiting search whose caller aborts before it starts", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const running = scripted(worker, db, "running", 100);
+        await delay(20);
+        const controller = new AbortController();
+        const abandoned = scripted(
+          worker,
+          db,
+          "abandoned",
+          0,
+          controller.signal,
+        );
+        const kept = scripted(worker, db, "kept", 0);
+        controller.abort();
+
+        await expect(abandoned).resolves.toEqual({ kind: "cancelled" });
+        await expectRows(running, "running", 2);
+        // The abandoned search never reached the worker.
+        await expectRows(kept, "kept", 3);
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("answers a running search's caller at once when it aborts and discards the late result", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const controller = new AbortController();
+        const startedAt = Date.now();
+        const running = scripted(worker, db, "running", 150, controller.signal);
+        await delay(20);
+        controller.abort();
+        await expect(running).resolves.toEqual({ kind: "cancelled" });
+        expect(Date.now() - startedAt).toBeLessThan(150);
+
+        // The running query cannot be interrupted, so it still counts.
+        await expectRows(scripted(worker, db, "next", 0), "next", 3);
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("answers running and waiting searches with unavailable when the worker exits", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const logger = new CapturingLogger();
+      const worker = createThreadSearchWorker({
+        logger,
+        restartDelayMs: 60_000,
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const crashing = scripted(worker, db, "crash", 50);
+        await delay(10);
+        const waiting = scripted(worker, db, "waiting", 0);
+
+        await expect(crashing).resolves.toEqual({ kind: "unavailable" });
+        await expect(waiting).resolves.toEqual({ kind: "unavailable" });
+        expect(logger.warnings).toHaveLength(1);
+        expect(logger.warnings[0]?.fields).toEqual({
+          code: 1,
+          errorCode: null,
+          restartInMs: 60_000,
+        });
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("answers running and waiting searches with shutdown when stopped", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        workerSource: scriptedWorkerSource,
+      });
+      await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+      const hanging = scripted(worker, db, "hang", 0);
+      const waiting = scripted(worker, db, "waiting", 0);
+      await delay(10);
+
+      const stopped = worker.stop();
+      await expect(hanging).resolves.toEqual({ kind: "shutdown" });
+      await expect(waiting).resolves.toEqual({ kind: "shutdown" });
+      await stopped;
+      await expect(scripted(worker, db, "after", 0)).resolves.toEqual({
+        kind: "shutdown",
+      });
+    });
+  });
+
+  it("stops promptly during restart backoff and does not restart", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        restartDelayMs: 50,
+        workerSource: scriptedWorkerSource,
+      });
+      await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+      await expect(scripted(worker, db, "crash", 0)).resolves.toEqual({
+        kind: "unavailable",
+      });
+      await expect(scripted(worker, db, "backoff", 0)).resolves.toEqual({
+        kind: "unavailable",
+      });
+
+      const startedAt = Date.now();
+      await worker.stop();
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      await delay(100);
+      await expect(scripted(worker, db, "after", 0)).resolves.toEqual({
+        kind: "shutdown",
+      });
+    });
+  });
+
+  it("turns a search away instead of running it on the main thread when the worker is busy", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Busy needle thread",
+      });
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        maxQueued: 0,
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const running = scripted(worker, db, "running", 100);
+        await delay(20);
+
+        const result = await searchThreadsOffMainThread(db, {
+          query: "busy needle",
+          limitPerGroup: 20,
+          worker,
+        });
+        expect(result).toMatchObject({
+          cancelled: false,
+          execution: "worker",
+          rejected: "busy",
+          results: {
+            active: { total: 0, results: [] },
+            archived: { total: 0, results: [] },
+          },
+        });
+        await expectRows(running, "running", 2);
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
+  it("drops worker rows for threads archived or deleted after the worker read them", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const kept = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Snapshot needle kept",
+      });
+      const archived = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Snapshot needle archived",
+      });
+      const deleted = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Snapshot needle deleted",
+      });
+      const prepared = prepareThreadSearchQuery({
+        limitPerGroup: 20,
+        query: "snapshot needle",
+      });
+      if (prepared === null) throw new Error("expected a prepared search");
+      const rows = db.$client
+        .prepare(prepared.sql)
+        .all(...prepared.params) as ThreadSearchMatchRow[];
+
+      archiveThread(db, noopNotifier, archived.id);
+      deleteThread(db, noopNotifier, deleted.id);
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        prefetchedRows: rows,
+        query: "snapshot needle",
+      });
+      expect(results.active.results.map((entry) => entry.thread.id)).toEqual([
+        kept.id,
+      ]);
+      expect(results.active.total).toBe(1);
+      expect(results.archived).toEqual({ total: 0, results: [] });
+    });
+  });
+
+  it("cancels a search when its AbortSignal has already aborted", async () => {
     await withFileDatabase(async ({ db, projectId }) => {
       createThread(db, noopNotifier, {
         projectId,
@@ -480,6 +698,7 @@ describe("createThreadSearchWorker", () => {
         });
 
         expect(result.cancelled).toBe(true);
+        expect(result.rejected).toBeNull();
         expect(result.results).toEqual({
           active: { total: 0, results: [] },
           archived: { total: 0, results: [] },
@@ -488,5 +707,24 @@ describe("createThreadSearchWorker", () => {
         await worker.stop();
       }
     });
+  });
+});
+
+describe("safeThreadSearchErrorCode", () => {
+  it("keeps only upper-case error codes", () => {
+    expect(
+      safeThreadSearchErrorCode(
+        Object.assign(new Error("no such column: secret"), {
+          code: "SQLITE_ERROR",
+        }),
+      ),
+    ).toBe("SQLITE_ERROR");
+    expect(
+      safeThreadSearchErrorCode(
+        Object.assign(new Error("x"), { code: "fts5: syntax near secret" }),
+      ),
+    ).toBeNull();
+    expect(safeThreadSearchErrorCode(new Error("plain"))).toBeNull();
+    expect(safeThreadSearchErrorCode("text")).toBeNull();
   });
 });

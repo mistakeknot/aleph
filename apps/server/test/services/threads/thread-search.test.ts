@@ -14,7 +14,10 @@ import {
   type ThreadSearchWorker,
 } from "@bb/db";
 import { createMigratedConnection } from "@bb/db/testing";
-import { publicApiRoutes, type ThreadSearchResponse } from "@bb/server-contract";
+import {
+  publicApiRoutes,
+  type ThreadSearchResponse,
+} from "@bb/server-contract";
 import { describe, expect, it } from "vitest";
 import {
   executeThreadSearch,
@@ -207,7 +210,7 @@ describe("executeThreadSearch telemetry and execution", () => {
     }
   });
 
-  it("serves thread search asynchronously and answers superseded searches on the main thread", async () => {
+  it("serves thread search asynchronously and turns busy or stopping searches away with a retryable 503", async () => {
     await withTestHarness(async (harness) => {
       const projectId = seedProject(harness.db);
       const thread = createThread(harness.db, noopNotifier, {
@@ -216,10 +219,9 @@ describe("executeThreadSearch telemetry and execution", () => {
         title: "Async route search needle",
       });
       const searchPath = `/api/v1${publicApiRoutes.threads.search.path}`;
+      const searchUrl = `${searchPath}?query=${encodeURIComponent("async route")}`;
 
-      const okResponse = await harness.app.request(
-        `${searchPath}?query=${encodeURIComponent("async route")}`,
-      );
+      const okResponse = await harness.app.request(searchUrl);
       expect(okResponse.status).toBe(200);
       const okBody = (await okResponse.json()) as ThreadSearchResponse;
       expect(okBody.active.total).toBe(1);
@@ -227,23 +229,76 @@ describe("executeThreadSearch telemetry and execution", () => {
         thread.id,
       ]);
 
-      const supersedingWorker: ThreadSearchWorker = {
-        query: () => Promise.resolve({ kind: "cancelled" }),
-        stop: () => Promise.resolve(),
-      };
       const originalWorker = harness.deps.threadSearchWorker;
-      harness.deps.threadSearchWorker = supersedingWorker;
       try {
-        const supersededResponse = await harness.app.request(
-          `${searchPath}?query=${encodeURIComponent("async route")}`,
-        );
-        expect(supersededResponse.status).toBe(200);
-        const supersededBody =
-          (await supersededResponse.json()) as ThreadSearchResponse;
-        expect(supersededBody).toEqual(okBody);
+        for (const [kind, code] of [
+          ["busy", "thread_search_busy"],
+          ["shutdown", "server_shutting_down"],
+        ] as const) {
+          harness.deps.threadSearchWorker = {
+            query: () => Promise.resolve({ kind }),
+            stop: () => Promise.resolve(),
+          } satisfies ThreadSearchWorker;
+          const response = await harness.app.request(searchUrl);
+          expect(response.status).toBe(503);
+          expect(await response.json()).toMatchObject({
+            code,
+            retryable: true,
+          });
+        }
+
+        harness.deps.threadSearchWorker = {
+          query: () => Promise.resolve({ kind: "unavailable" }),
+          stop: () => Promise.resolve(),
+        } satisfies ThreadSearchWorker;
+        const fallbackResponse = await harness.app.request(searchUrl);
+        expect(fallbackResponse.status).toBe(200);
+        expect(await fallbackResponse.json()).toEqual(okBody);
       } finally {
         harness.deps.threadSearchWorker = originalWorker;
       }
     });
+  });
+
+  it("logs only a fixed-pattern error code when a search fails", async () => {
+    const db = createMigratedConnection();
+    const warnLogs: { fields: unknown; message: string }[] = [];
+    const logger = {
+      debug(): void {},
+      error(): void {},
+      info(): void {},
+      warn(fields: unknown, message?: string): void {
+        warnLogs.push({ fields, message: message ?? "" });
+      },
+    } as unknown as ServerLogger;
+    try {
+      const failingWorker: ThreadSearchWorker = {
+        query: () =>
+          Promise.reject(
+            Object.assign(new Error("fts5: syntax error near secretneedle"), {
+              code: "SQLITE_ERROR",
+            }),
+          ),
+        stop: () => Promise.resolve(),
+      };
+      await expect(
+        executeThreadSearch(
+          { db, logger, threadSearchWorker: failingWorker },
+          { limitPerGroup: 20, query: "secretneedle" },
+        ),
+      ).rejects.toMatchObject({
+        body: { code: "thread_search_failed", message: "Thread search failed" },
+        status: 500,
+      });
+      expect(warnLogs).toEqual([
+        {
+          fields: { errorCode: "SQLITE_ERROR" },
+          message: "Thread search failed",
+        },
+      ]);
+      expect(JSON.stringify(warnLogs)).not.toContain("secretneedle");
+    } finally {
+      db.$client.close();
+    }
   });
 });

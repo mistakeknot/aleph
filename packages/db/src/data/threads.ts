@@ -216,6 +216,12 @@ export interface PreparedThreadSearchQuery {
 }
 
 interface HydrateThreadSearchGroupArgs {
+  /**
+   * Set when the rows came from another read snapshot (the search worker).
+   * Threads whose archived state no longer matches the group are dropped and
+   * the group total is reduced by the number dropped.
+   */
+  archived?: boolean;
   rows: readonly ThreadSearchMatchRow[];
   tokens: readonly string[];
 }
@@ -1469,16 +1475,31 @@ function hydrateThreadSearchGroup(
   );
 
   const results: ThreadSearchResult[] = [];
+  let dropped = 0;
   for (const threadId of threadIds) {
     const thread = threadsById.get(threadId);
     const matches = matchesByThreadId.get(threadId);
     if (thread === undefined || matches === undefined) {
+      dropped += 1;
+      continue;
+    }
+    if (
+      args.archived !== undefined &&
+      (thread.archivedAt !== null) !== args.archived
+    ) {
+      dropped += 1;
       continue;
     }
     results.push({ thread, matches });
   }
 
-  return { total: firstRow.total, results };
+  return {
+    total:
+      args.archived === undefined
+        ? firstRow.total
+        : Math.max(results.length, firstRow.total - dropped),
+    results,
+  };
 }
 
 export function searchThreadsWithPendingInteractionState(
@@ -1523,10 +1544,12 @@ export function searchThreadsWithPendingInteractionState(
 
   return {
     active: hydrateThreadSearchGroup(db, {
+      ...(args.prefetchedRows === undefined ? {} : { archived: false }),
       tokens,
       rows: rows.filter((row) => row.archived === 0),
     }),
     archived: hydrateThreadSearchGroup(db, {
+      ...(args.prefetchedRows === undefined ? {} : { archived: true }),
       tokens,
       rows: rows.filter((row) => row.archived === 1),
     }),
