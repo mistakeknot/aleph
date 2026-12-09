@@ -186,6 +186,34 @@ export function dropThreadRolesTable(db: DbConnection): void {
   db.$client.exec("DROP TABLE IF EXISTS thread_roles");
 }
 
+export function dropThreadSearchRevision(db: DbConnection): void {
+  db.$client.exec(
+    "DROP TRIGGER IF EXISTS thread_search_segments_revision_after_insert; DROP TRIGGER IF EXISTS thread_search_segments_revision_after_update; DROP TABLE IF EXISTS thread_search_revision_counter;",
+  );
+  const columns = db.$client
+    .prepare<[], { name: string }>("PRAGMA table_info(thread_search_segments)")
+    .all();
+  if (columns.some((column) => column.name === "revision"))
+    db.$client.exec("ALTER TABLE thread_search_segments DROP COLUMN revision");
+  for (const [table, statement] of [
+    [
+      "__bb_migration_ledger",
+      "DELETE FROM __bb_migration_ledger WHERE namespace = 'aleph' AND tag = 'A0017'",
+    ],
+    [
+      "__drizzle_migrations",
+      "DELETE FROM __drizzle_migrations WHERE created_at = 1794642257434",
+    ],
+  ] as const) {
+    if (
+      db.$client
+        .prepare("SELECT 1 FROM sqlite_master WHERE name = ?")
+        .get(table)
+    )
+      db.$client.exec(statement);
+  }
+}
+
 export function dropThreadRunStateTables(db: DbConnection): void {
   db.$client.exec(
     "DROP TABLE IF EXISTS thread_turn_requests; DROP TABLE IF EXISTS thread_run_states;",
@@ -222,6 +250,7 @@ export function restoreDiffViewedFilesTable(db: DbConnection): void {
 
 // Aleph's old-prefix fixtures must rewind both namespaces, not leave a future ledger gap.
 function rewindThreadRunState(db: DbConnection): void {
+  dropThreadSearchRevision(db);
   dropThreadRunStateTables(db);
   for (const table of ["__bb_migration_ledger", "__drizzle_migrations"]) {
     if (

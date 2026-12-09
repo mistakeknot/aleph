@@ -228,11 +228,9 @@ interface CurrentThreadSearchSegment {
 }
 
 interface ThreadSearchEvidenceFingerprint {
-  byteLength: number;
-  createdAt: number;
+  revision: number;
   segmentRowid: number;
   threadId: string;
-  updatedAt: number;
 }
 
 interface ThreadSearchSnippet {
@@ -302,7 +300,7 @@ function upsertThreadSearchSegment(
         sourceKey: args.sourceKey,
         sourceSeq: args.sourceSeq,
         text: searchableText,
-        updatedAt: sql`max(excluded.updated_at, thread_search_segments.updated_at + 1)`,
+        updatedAt: args.updatedAt,
       },
     })
     .run();
@@ -369,7 +367,7 @@ export function upsertThreadSearchSegmentBatch(
       source_key = excluded.source_key,
       source_seq = excluded.source_seq,
       text = excluded.text,
-      updated_at = max(excluded.updated_at, thread_search_segments.updated_at + 1)`);
+      updated_at = excluded.updated_at`);
 }
 
 function upsertThreadTitleSearchSegments(
@@ -1482,9 +1480,7 @@ function threadSearchEvidenceFingerprintExpression(): SQL {
   return sql`json_array(
     thread_search_segments.rowid,
     thread_search_segments.thread_id,
-    thread_search_segments.created_at,
-    thread_search_segments.updated_at,
-    length(CAST(thread_search_segments.text AS BLOB))
+    thread_search_segments.revision
   )`;
 }
 
@@ -1506,26 +1502,18 @@ function parseThreadSearchEvidence(
   }
   const fingerprints: ThreadSearchEvidenceFingerprint[] = [];
   for (const entry of parsed) {
-    if (!Array.isArray(entry) || entry.length !== 5) {
+    if (!Array.isArray(entry) || entry.length !== 3) {
       return null;
     }
-    const [segmentRowid, threadId, createdAt, updatedAt, byteLength] = entry;
+    const [segmentRowid, threadId, revision] = entry;
     if (
       typeof segmentRowid !== "number" ||
       typeof threadId !== "string" ||
-      typeof createdAt !== "number" ||
-      typeof updatedAt !== "number" ||
-      typeof byteLength !== "number"
+      typeof revision !== "number"
     ) {
       return null;
     }
-    fingerprints.push({
-      byteLength,
-      createdAt,
-      segmentRowid,
-      threadId,
-      updatedAt,
-    });
+    fingerprints.push({ revision, segmentRowid, threadId });
   }
   return fingerprints;
 }
@@ -1564,9 +1552,7 @@ function listStaleThreadSearchThreadIds(
         sql`SELECT
           thread_search_segments.rowid AS segmentRowid,
           thread_search_segments.thread_id AS threadId,
-          thread_search_segments.created_at AS createdAt,
-          thread_search_segments.updated_at AS updatedAt,
-          length(CAST(thread_search_segments.text AS BLOB)) AS byteLength
+          thread_search_segments.revision AS revision
         FROM thread_search_segments
         WHERE thread_search_segments.rowid IN (
           SELECT value FROM json_each(${JSON.stringify(segmentRowids)})
@@ -1581,9 +1567,7 @@ function listStaleThreadSearchThreadIds(
         currentFingerprint !== undefined &&
         fingerprint.threadId === threadId &&
         currentFingerprint.threadId === threadId &&
-        currentFingerprint.createdAt === fingerprint.createdAt &&
-        currentFingerprint.updatedAt === fingerprint.updatedAt &&
-        currentFingerprint.byteLength === fingerprint.byteLength
+        currentFingerprint.revision === fingerprint.revision
       );
     });
     if (!holds) {

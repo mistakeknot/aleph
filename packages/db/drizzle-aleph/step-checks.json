@@ -89,5 +89,12 @@
   },
   "A0016": {
     "createsTables": ["thread_roles"]
+  },
+  "A0017": {
+    "createsTables": ["thread_search_revision_counter"],
+    "writesTables": ["thread_search_segments", "thread_search_segments_fts"],
+    "rowDeltas": {
+      "thread_search_revision_counter": 1
+    }
   }
 }

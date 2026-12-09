@@ -1257,6 +1257,124 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
+  it("drops a worker thread when its only match is deleted and a same-millisecond insert reuses the rowid", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const seed = (title: string, texts: readonly string[]) => {
+        const thread = createThread(db, noopNotifier, {
+          projectId,
+          providerId: "codex",
+          title,
+        });
+        upsertThreadSearchSegments(db, {
+          segments: texts.map((text, index) => ({
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: `event:${index + 1}`,
+            sourceSeq: index + 1,
+            text,
+          })),
+          updatedAt: 1_000,
+        });
+        return thread;
+      };
+      const untouched = seed("First", ["ledger alpha", "needle beta"]);
+      const reused = seed("Second", ["ledger alpha", "needle beta"]);
+      const prepared = prepareThreadSearchQuery({
+        limitPerGroup: 20,
+        query: "ledger needle",
+      });
+      if (prepared === null) throw new Error("expected a prepared search");
+      const rows = db.$client
+        .prepare(prepared.sql)
+        .all(...prepared.params) as ThreadSearchMatchRow[];
+      expect(rows[0]?.total).toBe(2);
+      const needleRowid = (
+        db.$client
+          .prepare(
+            "SELECT rowid AS value FROM thread_search_segments WHERE thread_id = ? AND text = 'needle beta'",
+          )
+          .get(reused.id) as { value: number }
+      ).value;
+
+      db.$client
+        .prepare("DELETE FROM thread_search_segments WHERE rowid = ?")
+        .run(needleRowid);
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: reused.id,
+            sourceKind: "user_message",
+            sourceKey: "event:3",
+            sourceSeq: 3,
+            text: "ledger beta",
+          },
+        ],
+        updatedAt: 1_000,
+      });
+      expect(
+        db.$client
+          .prepare(
+            "SELECT rowid AS value FROM thread_search_segments WHERE thread_id = ? AND text = 'ledger beta'",
+          )
+          .get(reused.id),
+      ).toEqual({ value: needleRowid });
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        prefetchedRows: rows,
+        query: "ledger needle",
+      });
+      expect(results.active.results.map((entry) => entry.thread.id)).toEqual([
+        untouched.id,
+      ]);
+      expect(results.active.total).toBe(1);
+    });
+  });
+
+  it("gives every inserted or updated search segment a new revision", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const thread = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Revisions",
+      });
+      const revisionOf = (sourceKey: string) =>
+        (
+          db.$client
+            .prepare(
+              "SELECT revision AS value FROM thread_search_segments WHERE thread_id = ? AND source_key = ?",
+            )
+            .get(thread.id, sourceKey) as { value: number }
+        ).value;
+      const write = (sourceKey: string, text: string) =>
+        upsertThreadSearchSegments(db, {
+          segments: [
+            {
+              threadId: thread.id,
+              sourceKind: "user_message",
+              sourceKey,
+              sourceSeq: 1,
+              text,
+            },
+          ],
+          updatedAt: 1_000,
+        });
+
+      write("event:1", "first text");
+      const inserted = revisionOf("event:1");
+      expect(inserted).toBeGreaterThan(0);
+      write("event:1", "second text");
+      const updated = revisionOf("event:1");
+      expect(updated).toBeGreaterThan(inserted);
+      write("event:2", "other text");
+      expect(revisionOf("event:2")).toBeGreaterThan(updated);
+      const counter = db.$client
+        .prepare("SELECT value FROM thread_search_revision_counter")
+        .all() as Array<{ value: number }>;
+      expect(counter).toEqual([{ value: revisionOf("event:2") }]);
+    });
+  });
+
   it("cancels a search when its AbortSignal has already aborted", async () => {
     await withFileDatabase(async ({ db, projectId }) => {
       createThread(db, noopNotifier, {

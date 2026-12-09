@@ -37,7 +37,8 @@ describe("queue wake attribution", () => {
       steps: { id: string }[];
     };
     manifest.steps = manifest.steps.filter(
-      (step) => step.id !== "A0015" && step.id !== "A0016",
+      (step) =>
+        step.id !== "A0015" && step.id !== "A0016" && step.id !== "A0017",
     );
     writeFileSync(manifestPath, JSON.stringify(manifest));
     const db = createConnection(":memory:");

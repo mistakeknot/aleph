@@ -16,6 +16,7 @@ import {
   dropPluginFailureLabelColumns,
   dropQueueWakeColumns,
   dropThreadRolesTable,
+  dropThreadSearchRevision,
   dropThreadRunStateTables,
   dropThreadStatusChangedAtColumn,
   restoreDiffViewedFilesTable,
@@ -635,6 +636,7 @@ function rewindPostOracleSteps(db: DbConnection): void {
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
   dropQueueWakeColumns(db);
+  dropThreadSearchRevision(db);
   dropThreadRolesTable(db);
   dropQueuedMessageDeliveryColumns(db);
   dropThreadStatusChangedAtColumn(db);
@@ -758,6 +760,7 @@ function rewindEnvironmentProvisioningMigration(db: DbConnection): void {
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
   dropQueueWakeColumns(db);
+  dropThreadSearchRevision(db);
   dropThreadRolesTable(db);
   db.$client.exec("DROP TRIGGER IF EXISTS threads_lifecycle_owner_insert");
   db.$client.exec("DROP TRIGGER IF EXISTS threads_lifecycle_owner_immutable");
@@ -811,6 +814,7 @@ function dropQueuedMessageAttemptColumns(db: DbConnection): void {
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
   dropQueueWakeColumns(db);
+  dropThreadSearchRevision(db);
   dropThreadRolesTable(db);
   const columns = db.$client
     .prepare<[], TableInfoRow>("PRAGMA table_info(queued_thread_messages)")
@@ -919,6 +923,7 @@ function rewindMachineProvidersMigration(db: DbConnection): void {
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
   dropQueueWakeColumns(db);
+  dropThreadSearchRevision(db);
   dropThreadRolesTable(db);
   db.$client.exec("DROP TABLE IF EXISTS ui_preference_defaults");
   db.$client.exec("DROP TABLE IF EXISTS idempotent_thread_operations");
@@ -2673,6 +2678,7 @@ describe("migrate", () => {
       dropThreadRunStateTables(db);
       dropPluginFailureLabelColumns(db);
       dropQueueWakeColumns(db);
+      dropThreadSearchRevision(db);
       dropThreadRolesTable(db);
       restoreDiffViewedFilesTable(db);
       db.$client
@@ -2686,7 +2692,7 @@ describe("migrate", () => {
         )
         .run(threadStatusChangedAtMigrationWhen);
       db.$client.exec(
-        "DELETE FROM __bb_migration_ledger WHERE tag IN ('A0016', 'A0015', 'A0014', '0150_thread_status_changed_at', '0151_hand_diff_viewed_files_to_git_plugin', '0152_small_storage_cleanups', '0153_sweep_item_failures', '0154_thread_purges', '0155_declare_project_sources_default_index', '0156_plugin_failure_labels', '0157_thread_run_state')",
+        "DELETE FROM __bb_migration_ledger WHERE tag IN ('A0017', 'A0016', 'A0015', 'A0014', '0150_thread_status_changed_at', '0151_hand_diff_viewed_files_to_git_plugin', '0152_small_storage_cleanups', '0153_sweep_item_failures', '0154_thread_purges', '0155_declare_project_sources_default_index', '0156_plugin_failure_labels', '0157_thread_run_state')",
       );
 
       migrate(db);
@@ -3509,6 +3515,7 @@ describe("migrate", () => {
       dropThreadRunStateTables(db);
       dropPluginFailureLabelColumns(db);
       dropQueueWakeColumns(db);
+      dropThreadSearchRevision(db);
       dropThreadRolesTable(db);
       db.$client.prepare("DROP INDEX projects_deleted_idx").run();
       db.$client.prepare("ALTER TABLE projects DROP COLUMN deleted_at").run();
@@ -3929,6 +3936,7 @@ describe("migrate", () => {
       dropThreadRunStateTables(db);
       dropPluginFailureLabelColumns(db);
       dropQueueWakeColumns(db);
+      dropThreadSearchRevision(db);
       dropThreadRolesTable(db);
 
       expect(() => migrate(db)).not.toThrow();

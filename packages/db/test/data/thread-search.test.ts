@@ -100,6 +100,16 @@ function runThreadSearchMigrationFiles(
       db.$client.exec(statement);
     }
   }
+  const revisionSql = readFileSync(
+    resolve(__dirname, "../../drizzle-aleph/A0017_thread_search_revision.sql"),
+    "utf-8",
+  );
+  for (const statement of revisionSql
+    .split("--> statement-breakpoint")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)) {
+    db.$client.exec(statement);
+  }
 }
 
 function dropThreadSearchSchema(db: ReturnType<typeof createConnection>): void {
@@ -109,6 +119,7 @@ function dropThreadSearchSchema(db: ReturnType<typeof createConnection>): void {
     DROP TRIGGER IF EXISTS thread_search_segments_after_insert;
     DROP TABLE IF EXISTS thread_search_segments_fts;
     DROP TABLE IF EXISTS thread_search_segments;
+    DROP TABLE IF EXISTS thread_search_revision_counter;
   `);
 }
 
