@@ -20,6 +20,21 @@ export type {
   WalCheckpointer,
   WalCheckpointLogger,
 } from "./wal-checkpointer.js";
+export {
+  createThreadSearchWorker,
+  searchThreadsOffMainThread,
+  THREAD_SEARCH_WORKER_RESTART_DELAY_MS,
+} from "./thread-search-worker.js";
+export type {
+  CreateThreadSearchWorkerArgs,
+  SearchThreadsOffMainThreadArgs,
+  SearchThreadsOffMainThreadResult,
+  ThreadSearchExecutionPath,
+  ThreadSearchQueryOutcome,
+  ThreadSearchWorker,
+  ThreadSearchWorkerLogger,
+  ThreadSearchWorkerQueryArgs,
+} from "./thread-search-worker.js";
 
 export * from "./schema.js";
 export {

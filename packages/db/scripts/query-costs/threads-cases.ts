@@ -424,6 +424,15 @@ const THREAD_LISTING_CASES: readonly QueryCostCase<ThreadsSeed>[] = [
       }),
   },
   {
+    name: `${THREADS}#searchThreadsWithPendingInteractionState`,
+    variant: "short prefix",
+    run: (db) =>
+      searchThreadsWithPendingInteractionState(db, {
+        query: "te",
+        limitPerGroup: THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
+      }),
+  },
+  {
     name: `${THREADS}#listThreadsWithPendingInteractionStateForProjects`,
     run: (db, _fixture, seed) =>
       listThreadsWithPendingInteractionStateForProjects(db, {
