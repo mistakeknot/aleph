@@ -14,10 +14,6 @@ import {
 
 export const THREAD_SEARCH_WORKER_RESTART_DELAY_MS = 10_000;
 const THREAD_SEARCH_WORKER_STOP_TIMEOUT_MS = 5_000;
-/**
- * Distinct searches that may wait behind the running one. Identical searches
- * share one slot; a search that finds every slot taken is answered "busy".
- */
 export const THREAD_SEARCH_WORKER_MAX_QUEUED = 4;
 
 const threadSearchWorkerSource = String.raw`
@@ -79,14 +75,6 @@ export interface ThreadSearchWorkerLogger {
   warn(fields: object, message: string): void;
 }
 
-/**
- * - "rows": the worker answered.
- * - "cancelled": the caller's own signal aborted.
- * - "busy": every queue slot is taken; the caller should retry later.
- * - "shutdown": the worker is stopping; the caller should retry later.
- * - "unavailable": the worker cannot serve this database or has failed, so the
- *   caller may run the search on the main thread.
- */
 export type ThreadSearchQueryOutcome<TRow> =
   | { kind: "rows"; rows: TRow[] }
   | { kind: "busy" }
@@ -111,10 +99,8 @@ export interface ThreadSearchWorker {
 export interface CreateThreadSearchWorkerArgs {
   busyTimeoutMs?: number;
   logger: ThreadSearchWorkerLogger;
-  /** Defaults to THREAD_SEARCH_WORKER_MAX_QUEUED. */
   maxQueued?: number;
   restartDelayMs?: number;
-  /** Override inline worker source for tests. */
   workerSource?: string;
 }
 
@@ -128,7 +114,6 @@ export interface SearchThreadsOffMainThreadArgs extends Pick<
 
 export interface SearchThreadsOffMainThreadResult {
   cancelled: boolean;
-  /** Set when the worker turned the search away; the caller should retry. */
   rejected: "busy" | "shutdown" | null;
   execution: ThreadSearchExecutionPath;
   results: ThreadSearchResults;
@@ -157,10 +142,6 @@ interface PendingQuery {
 
 const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
-/**
- * Error text from SQLite or the worker can quote search terms, so logs carry
- * only an error code that matches a fixed upper-case pattern.
- */
 export function safeThreadSearchErrorCode(error: unknown): string | null {
   if (typeof error !== "object" || error === null || !("code" in error)) {
     return null;
@@ -250,8 +231,6 @@ export function createThreadSearchWorker(
     Math.trunc(args.maxQueued ?? THREAD_SEARCH_WORKER_MAX_QUEUED),
   );
   let nextRequestId = 1;
-  // One query runs on the worker at a time; distinct searches wait in FIFO
-  // order behind it, up to maxQueued of them.
   let inFlight: PendingQuery | null = null;
   const waiting: PendingQuery[] = [];
 
@@ -304,8 +283,6 @@ export function createThreadSearchWorker(
     waiter.cleanupAbort();
     waiter.resolve({ kind: "cancelled" });
     if (entry.waiters.size > 0 || entry.dispatched) return;
-    // Nobody is waiting for a query the worker has not started, so drop it.
-    // A started query cannot be interrupted; its result is discarded.
     const index = waiting.indexOf(entry);
     if (index !== -1) {
       waiting.splice(index, 1);
@@ -367,8 +344,6 @@ export function createThreadSearchWorker(
         const failed = inFlight;
         inFlight = null;
         if (failed.waiters.size > 0) {
-          // The SQLite error text can quote search terms, so it is not
-          // logged; the main-thread fallback reports the same failure.
           logger.warn(
             {},
             "Thread search worker query failed; falling back to main-thread search",
@@ -524,8 +499,6 @@ export function createThreadSearchWorker(
           clearTimeout(restartTimer);
           restartTimer = null;
         }
-        // Callers still waiting get "shutdown" right away, so an HTTP drain
-        // never waits on a search the worker has not finished.
         settleAllPending({ kind: "shutdown" });
         const current = worker;
         if (current === null) return;
@@ -602,9 +575,6 @@ export async function searchThreadsOffMainThread(
     if (args.signal?.aborted || outcome.kind === "cancelled") {
       return notAnswered("worker", null);
     }
-    // A busy or stopping worker turns the search away instead of running it
-    // on the main thread: the main-thread fallback is only for a worker that
-    // has failed or cannot open this database.
     if (outcome.kind === "busy" || outcome.kind === "shutdown") {
       return notAnswered("worker", outcome.kind);
     }

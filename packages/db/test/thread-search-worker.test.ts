@@ -65,10 +65,6 @@ async function withFileDatabase(
   }
 }
 
-/**
- * A worker that answers each query with its label and a running query count.
- * params: [label, delayMs]. Label "hang" never answers; "crash" exits.
- */
 const scriptedWorkerSource = String.raw`
   "use strict";
   const { parentPort } = require("node:worker_threads");
@@ -456,7 +452,6 @@ describe("createThreadSearchWorker", () => {
         await expect(scripted(worker, db, "overflow", 0)).resolves.toEqual({
           kind: "busy",
         });
-        // An identical search joins the waiting one instead of taking a slot.
         const waitingAgain = scripted(worker, db, "waiting", 0);
 
         await expectRows(running, "running", 2);
@@ -491,7 +486,6 @@ describe("createThreadSearchWorker", () => {
 
         await expect(abandoned).resolves.toEqual({ kind: "cancelled" });
         await expectRows(running, "running", 2);
-        // The abandoned search never reached the worker.
         await expectRows(kept, "kept", 3);
       } finally {
         await worker.stop();
@@ -515,7 +509,6 @@ describe("createThreadSearchWorker", () => {
         await expect(running).resolves.toEqual({ kind: "cancelled" });
         expect(Date.now() - startedAt).toBeLessThan(150);
 
-        // The running query cannot be interrupted, so it still counts.
         await expectRows(scripted(worker, db, "next", 0), "next", 3);
       } finally {
         await worker.stop();

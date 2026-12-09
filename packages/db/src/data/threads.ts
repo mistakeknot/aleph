@@ -153,12 +153,7 @@ export interface SearchThreadsWithPendingInteractionStateArgs {
    * The first of these that matches the query leads its group.
    */
   learnedThreadIds?: readonly string[];
-  /**
-   * Pre-fetched match rows (for example from the off-thread search worker).
-   * When provided, skips the synchronous FTS query and hydrates these rows.
-   */
   prefetchedRows?: readonly ThreadSearchMatchRow[];
-  /** Optional callback receiving content-free search statistics. */
   onStats?: (stats: ThreadSearchStats) => void;
 }
 
@@ -216,11 +211,6 @@ export interface PreparedThreadSearchQuery {
 }
 
 interface HydrateThreadSearchGroupArgs {
-  /**
-   * Set when the rows came from another read snapshot (the search worker).
-   * Threads whose archived state no longer matches the group are dropped and
-   * the group total is reduced by the number dropped.
-   */
   archived?: boolean;
   rows: readonly ThreadSearchMatchRow[];
   tokens: readonly string[];

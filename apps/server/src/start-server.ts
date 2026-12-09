@@ -665,8 +665,6 @@ export async function runServer(
           resolve();
         });
       });
-      // Stopping the search worker first answers its waiting searches with
-      // a retryable 503, so the HTTP drain below does not wait on them.
       const threadSearchStopped = threadSearchWorker.stop();
       await tunnelIngress.closeAll();
       await closeWebSockets();

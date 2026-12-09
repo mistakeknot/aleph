@@ -67,8 +67,6 @@ export async function executeThreadSearch(
         : { worker: deps.threadSearchWorker }),
     });
   } catch (error) {
-    // SQLite error text can quote the search terms, so neither this log nor
-    // the error response carries it; only a fixed-pattern error code does.
     deps.logger.warn(
       { errorCode: safeThreadSearchErrorCode(error) },
       "Thread search failed",
