@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
   encodeClientTurnRequestIdNumber,
   threadScope,
   turnScope,
   type PromptInput,
+  type ThreadSearchSourceKind,
 } from "@bb/domain";
 import { createConnection } from "../../src/connection.js";
 import { noopNotifier } from "../../src/notifier.js";
@@ -22,9 +24,23 @@ import {
   pinThread,
   searchThreadsWithPendingInteractionState,
   updateThread,
+  upsertThreadSearchSegmentBatch,
   upsertThreadSearchSegments,
 } from "../../src/data/threads.js";
 import { createMigratedConnection } from "../../src/testing.js";
+
+const LARGE_SEGMENT_CHARS = 8_000_000;
+const LARGE_SEGMENT_NORMALIZE_CALL_LIMIT = 50_000;
+const HIGHLIGHT_SCAN_MAX_CHARS = 262_144;
+const SEARCH_SEGMENT_READ_MAX_CHARS = HIGHLIGHT_SCAN_MAX_CHARS + 8192;
+
+interface CappedSegmentWrite {
+  threadId: string;
+  sourceKind: ThreadSearchSourceKind;
+  sourceKey: string;
+  text: string;
+  updatedAt: number;
+}
 
 interface SetupResult {
   db: ReturnType<typeof createConnection>;
@@ -47,6 +63,24 @@ function closeConnection(db: ReturnType<typeof createConnection>): void {
   db.$client.close();
 }
 
+function insertLegacyOversizedSearchSegment(
+  db: ReturnType<typeof createConnection>,
+  args: { threadId: string; sourceKey: string; text: string },
+): void {
+  db.run(sql`INSERT INTO thread_search_segments
+    (id, thread_id, source_kind, source_key, source_seq, text, created_at, updated_at)
+    VALUES (
+      ${`${args.threadId}:user_message:${args.sourceKey}`},
+      ${args.threadId},
+      'user_message',
+      ${args.sourceKey},
+      1,
+      ${args.text},
+      1,
+      1
+    )`);
+}
+
 function runThreadSearchMigrationFiles(
   db: ReturnType<typeof createConnection>,
 ): void {
@@ -66,6 +100,16 @@ function runThreadSearchMigrationFiles(
       db.$client.exec(statement);
     }
   }
+  const revisionSql = readFileSync(
+    resolve(__dirname, "../../drizzle-aleph/A0017_thread_search_revision.sql"),
+    "utf-8",
+  );
+  for (const statement of revisionSql
+    .split("--> statement-breakpoint")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)) {
+    db.$client.exec(statement);
+  }
 }
 
 function dropThreadSearchSchema(db: ReturnType<typeof createConnection>): void {
@@ -75,6 +119,7 @@ function dropThreadSearchSchema(db: ReturnType<typeof createConnection>): void {
     DROP TRIGGER IF EXISTS thread_search_segments_after_insert;
     DROP TABLE IF EXISTS thread_search_segments_fts;
     DROP TABLE IF EXISTS thread_search_segments;
+    DROP TABLE IF EXISTS thread_search_revision_counter;
   `);
 }
 
@@ -1169,6 +1214,629 @@ describe("thread search data", () => {
       expect(
         range === undefined ? null : match.text.slice(range.start, range.end),
       ).toBe("surrogateneedle");
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("bounds highlight work on very large segments", () => {
+    const { db, project } = setup();
+    try {
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title: "Huge pasted log thread",
+      });
+      const filler = "lorem ipsum dolor sit amet ";
+      const head = filler.repeat(40);
+      const text = `${head}hugeneedle ${filler.repeat(
+        Math.ceil(LARGE_SEGMENT_CHARS / filler.length),
+      )}`;
+      insertLegacyOversizedSearchSegment(db, {
+        threadId: thread.id,
+        sourceKey: "event:1",
+        text,
+      });
+
+      const normalizeSpy = vi.spyOn(String.prototype, "normalize");
+      let normalizeCalls = 0;
+      let results: ReturnType<typeof searchThreadsWithPendingInteractionState>;
+      try {
+        results = searchThreadsWithPendingInteractionState(db, {
+          query: "hugeneedle",
+          limitPerGroup: 20,
+        });
+        normalizeCalls = normalizeSpy.mock.calls.length;
+      } finally {
+        normalizeSpy.mockRestore();
+      }
+
+      const match = results.active.results[0]?.matches.find(
+        (candidate) => candidate.sourceKind === "user_message",
+      );
+      expect(match).toBeDefined();
+      if (match === undefined) {
+        return;
+      }
+      expect(match.text.length).toBeLessThanOrEqual(162);
+      expect(match.highlightRanges).toHaveLength(1);
+      const range = match.highlightRanges[0];
+      expect(
+        range === undefined ? null : match.text.slice(range.start, range.end),
+      ).toBe("hugeneedle");
+      expect(normalizeCalls).toBeLessThan(LARGE_SEGMENT_NORMALIZE_CALL_LIMIT);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("caps the indexed text of very large segments at insert", () => {
+    const { db, project } = setup();
+    try {
+      const filler = "lorem ipsum dolor sit amet ";
+      const text = `capheadneedle ${filler.repeat(
+        Math.ceil(LARGE_SEGMENT_CHARS / filler.length),
+      )} captailneedle`;
+      const writers = [
+        (threadId: string) =>
+          upsertThreadSearchSegments(db, {
+            segments: [
+              {
+                threadId,
+                sourceKind: "user_message",
+                sourceKey: "event:1",
+                sourceSeq: 1,
+                text,
+              },
+            ],
+          }),
+        (threadId: string) =>
+          upsertThreadSearchSegmentBatch(db, {
+            updatedAt: 1,
+            segments: [
+              {
+                threadId,
+                sourceKind: "user_message",
+                sourceKey: "event:1",
+                sourceSeq: 1,
+                text,
+              },
+            ],
+          }),
+      ];
+      for (const [index, write] of writers.entries()) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: `Capped segment thread ${index}`,
+        });
+        write(thread.id);
+      }
+
+      const stored = db.all<{ length: number }>(
+        sql`SELECT length(text) AS length FROM thread_search_segments
+          WHERE source_kind = 'user_message'`,
+      );
+      expect(stored.map((row) => row.length)).toEqual([
+        SEARCH_SEGMENT_READ_MAX_CHARS,
+        SEARCH_SEGMENT_READ_MAX_CHARS,
+      ]);
+      const headResults = searchThreadsWithPendingInteractionState(db, {
+        query: "capheadneedle",
+        limitPerGroup: 20,
+      });
+      expect(headResults.active.results).toHaveLength(writers.length);
+      const tailResults = searchThreadsWithPendingInteractionState(db, {
+        query: "captailneedle",
+        limitPerGroup: 20,
+      });
+      expect(tailResults.active.results).toHaveLength(0);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("never splits a surrogate pair when capping indexed text", () => {
+    const { db, project } = setup();
+    try {
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title: "Capped surrogate thread",
+      });
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: `${"a".repeat(SEARCH_SEGMENT_READ_MAX_CHARS - 1)}\u{1F600} tail`,
+          },
+        ],
+      });
+
+      const stored = db.all<{ text: string }>(
+        sql`SELECT text FROM thread_search_segments
+          WHERE source_kind = 'user_message'`,
+      );
+      expect(stored[0]?.text).toBe(
+        "a".repeat(SEARCH_SEGMENT_READ_MAX_CHARS - 1),
+      );
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  const cappedSegmentWriters = [
+    {
+      name: "per-segment upsert",
+      write: (
+        db: ReturnType<typeof createConnection>,
+        segment: CappedSegmentWrite,
+      ) =>
+        upsertThreadSearchSegments(db, {
+          updatedAt: segment.updatedAt,
+          segments: [{ ...segment, sourceSeq: 1 }],
+        }),
+    },
+    {
+      name: "batch upsert",
+      write: (
+        db: ReturnType<typeof createConnection>,
+        segment: CappedSegmentWrite,
+      ) =>
+        upsertThreadSearchSegmentBatch(db, {
+          updatedAt: segment.updatedAt,
+          segments: [{ ...segment, sourceSeq: 1 }],
+        }),
+    },
+  ];
+
+  it.each(
+    cappedSegmentWriters.flatMap((writer) =>
+      (["title", "title_fallback"] as const).map((sourceKind) => ({
+        ...writer,
+        sourceKind,
+      })),
+    ),
+  )(
+    "keeps an oversized $sourceKind segment whole through the $name",
+    ({ write, sourceKind }) => {
+      const { db, project } = setup();
+      try {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: "Uncapped title thread",
+        });
+        const text = `titleheadneedle ${"t".repeat(
+          SEARCH_SEGMENT_READ_MAX_CHARS,
+        )} titletailneedle`;
+        write(db, {
+          threadId: thread.id,
+          sourceKind,
+          sourceKey: sourceKind,
+          text,
+          updatedAt: 1,
+        });
+
+        const stored = db.all<{ text: string }>(
+          sql`SELECT text FROM thread_search_segments
+            WHERE thread_id = ${thread.id} AND source_kind = ${sourceKind}`,
+        );
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.text).toBe(text);
+      } finally {
+        closeConnection(db);
+      }
+    },
+  );
+
+  it.each(cappedSegmentWriters)(
+    "updates a capped segment through the $name when its text changes only past the cap",
+    ({ write }) => {
+      const { db, project } = setup();
+      try {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: "Capped re-upsert thread",
+        });
+        const head = "reupsertneedle ";
+        const prefix = `${head}${"b".repeat(
+          SEARCH_SEGMENT_READ_MAX_CHARS - head.length,
+        )}`;
+        const segment = {
+          threadId: thread.id,
+          sourceKind: "user_message" as const,
+          sourceKey: "event:1",
+        };
+        write(db, { ...segment, text: `${prefix} firsttail`, updatedAt: 1 });
+        write(db, { ...segment, text: `${prefix} secondtail`, updatedAt: 2 });
+
+        const stored = db.all<{
+          text: string;
+          createdAt: number;
+          updatedAt: number;
+        }>(
+          sql`SELECT text, created_at AS createdAt, updated_at AS updatedAt
+            FROM thread_search_segments
+            WHERE thread_id = ${thread.id} AND source_kind = 'user_message'`,
+        );
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.text).toBe(prefix);
+        expect(stored[0]?.createdAt).toBe(1);
+        expect(stored[0]?.updatedAt).toBe(2);
+        const results = searchThreadsWithPendingInteractionState(db, {
+          query: "reupsertneedle",
+          limitPerGroup: 20,
+        });
+        expect(results.active.results.map((result) => result.thread.id)).toEqual(
+          [thread.id],
+        );
+      } finally {
+        closeConnection(db);
+      }
+    },
+  );
+
+  it("reads a bounded prefix of very large segments from the database", () => {
+    const { db, project } = setup();
+    try {
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title: "Huge segment read thread",
+      });
+      const filler = "lorem ipsum dolor sit amet ";
+      const text = `readneedle ${filler.repeat(
+        Math.ceil(LARGE_SEGMENT_CHARS / filler.length),
+      )}`;
+      insertLegacyOversizedSearchSegment(db, {
+        threadId: thread.id,
+        sourceKey: "event:1",
+        text,
+      });
+
+      const allSpy = vi.spyOn(db, "all");
+      let longestRowText = 0;
+      let results: ReturnType<typeof searchThreadsWithPendingInteractionState>;
+      try {
+        results = searchThreadsWithPendingInteractionState(db, {
+          query: "readneedle",
+          limitPerGroup: 20,
+        });
+        for (const call of allSpy.mock.results) {
+          const rows: unknown = call.value;
+          if (!Array.isArray(rows)) {
+            continue;
+          }
+          for (const row of rows) {
+            const rowText: unknown =
+              typeof row === "object" && row !== null && "text" in row
+                ? row.text
+                : undefined;
+            if (typeof rowText === "string") {
+              longestRowText = Math.max(longestRowText, rowText.length);
+            }
+          }
+        }
+      } finally {
+        allSpy.mockRestore();
+      }
+
+      expect(longestRowText).toBeGreaterThan(HIGHLIGHT_SCAN_MAX_CHARS);
+      expect(longestRowText).toBeLessThanOrEqual(SEARCH_SEGMENT_READ_MAX_CHARS);
+      const match = results.active.results[0]?.matches.find(
+        (candidate) => candidate.sourceKind === "user_message",
+      );
+      expect(match?.text.startsWith("readneedle")).toBe(true);
+      expect(match?.text.endsWith("…")).toBe(true);
+      expect(match?.highlightRanges).toEqual([{ start: 0, end: 10 }]);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("keeps the full text of segments with an embedded NUL before the read bound", () => {
+    const { db, project } = setup();
+    try {
+      const cases = [
+        { name: "short", text: "prefix\u0000 nulneedle tail" },
+        {
+          name: "long",
+          text: `prefix\u0000 nulneedle ${"z".repeat(SEARCH_SEGMENT_READ_MAX_CHARS)}`,
+        },
+      ];
+      for (const [index, testCase] of cases.entries()) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: `Embedded NUL thread ${testCase.name}`,
+        });
+        insertLegacyOversizedSearchSegment(db, {
+          threadId: thread.id,
+          sourceKey: `event:${index + 1}`,
+          text: testCase.text,
+        });
+      }
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: "nulneedle",
+        limitPerGroup: 20,
+      });
+
+      expect(results.active.results).toHaveLength(cases.length);
+      for (const result of results.active.results) {
+        const match = result.matches.find(
+          (candidate) => candidate.sourceKind === "user_message",
+        );
+        const range = match?.highlightRanges[0];
+        expect(
+          range === undefined ? "" : match?.text.slice(range.start, range.end),
+        ).toBe("nulneedle");
+      }
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("keeps the full text of a title longer than the read bound", () => {
+    const { db, project } = setup();
+    try {
+      const title = `${"t".repeat(SEARCH_SEGMENT_READ_MAX_CHARS)} titleneedle`;
+      createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title,
+      });
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: "titleneedle",
+        limitPerGroup: 20,
+      });
+
+      const match = results.active.results[0]?.matches.find(
+        (candidate) => candidate.sourceKind === "title",
+      );
+      expect(match?.text).toBe(title);
+      expect(match?.highlightRanges).toEqual([
+        { start: title.length - 11, end: title.length },
+      ]);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("highlights a match far into a long segment and across scan windows", () => {
+    const { db, project } = setup();
+    try {
+      const offsets = [4085, 4090, 4093, 4096, 4100, 100_000];
+      for (const offset of offsets) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: `Deep match thread ${offset}`,
+        });
+        upsertThreadSearchSegments(db, {
+          segments: [
+            {
+              threadId: thread.id,
+              sourceKind: "assistant_message",
+              sourceKey: "event:1",
+              sourceSeq: 1,
+              text: `${"x".repeat(offset)} deepneedle ${"y".repeat(5000)}`,
+            },
+          ],
+        });
+      }
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: "deepneedle",
+        limitPerGroup: 20,
+      });
+
+      const matches = results.active.results.flatMap((result) =>
+        result.matches.filter(
+          (candidate) => candidate.sourceKind === "assistant_message",
+        ),
+      );
+      expect(matches).toHaveLength(offsets.length);
+      for (const match of matches) {
+        expect(match.text.startsWith("…")).toBe(true);
+        expect(match.highlightRanges).toHaveLength(1);
+        const range = match.highlightRanges[0];
+        expect(
+          range === undefined ? null : match.text.slice(range.start, range.end),
+        ).toBe("deepneedle");
+      }
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("shows a match past the highlight scan limit from the start of the text", () => {
+    const { db, project } = setup();
+    try {
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title: "Far match thread",
+      });
+      insertLegacyOversizedSearchSegment(db, {
+        threadId: thread.id,
+        sourceKey: "event:1",
+        text: `${"word ".repeat(400_000)}farneedle tail`,
+      });
+
+      const normalizeSpy = vi.spyOn(String.prototype, "normalize");
+      let normalizeCalls = 0;
+      let results: ReturnType<typeof searchThreadsWithPendingInteractionState>;
+      try {
+        results = searchThreadsWithPendingInteractionState(db, {
+          query: "farneedle",
+          limitPerGroup: 20,
+        });
+        normalizeCalls = normalizeSpy.mock.calls.length;
+      } finally {
+        normalizeSpy.mockRestore();
+      }
+
+      const match = results.active.results[0]?.matches.find(
+        (candidate) => candidate.sourceKind === "user_message",
+      );
+      expect(match).toBeDefined();
+      expect(match?.text.startsWith("word word ")).toBe(true);
+      expect(match?.text.endsWith("…")).toBe(true);
+      expect(match?.highlightRanges).toEqual([]);
+      expect(normalizeCalls).toBeLessThan(HIGHLIGHT_SCAN_MAX_CHARS * 2);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("highlights matches whose combining marks cross scan window boundaries", () => {
+    const { db, project } = setup();
+    try {
+      const cases = [
+        { matchStart: 4010, marks: 100 },
+        { matchStart: 2000, marks: 2100 },
+        { matchStart: 4095, marks: 2100 },
+      ];
+      for (const [index, testCase] of cases.entries()) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: `Combining marks thread ${index}`,
+        });
+        upsertThreadSearchSegments(db, {
+          segments: [
+            {
+              threadId: thread.id,
+              sourceKind: "assistant_message",
+              sourceKey: "event:1",
+              sourceSeq: 1,
+              text: `${"x".repeat(testCase.matchStart - 1)} a${"\u0301".repeat(testCase.marks)}b ${"y".repeat(5000)}`,
+            },
+          ],
+        });
+      }
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: "ab",
+        limitPerGroup: 20,
+      });
+
+      const matchesByTitle = new Map(
+        results.active.results.map((result) => [
+          result.thread.title,
+          result.matches.find(
+            (candidate) => candidate.sourceKind === "assistant_message",
+          ),
+        ]),
+      );
+      for (const [index, testCase] of cases.entries()) {
+        const match = matchesByTitle.get(`Combining marks thread ${index}`);
+        expect(match).toBeDefined();
+        expect(match?.highlightRanges).toHaveLength(1);
+        const range = match?.highlightRanges[0];
+        const highlighted =
+          range === undefined
+            ? ""
+            : (match?.text.slice(range.start, range.end) ?? "");
+        const word = `a${"\u0301".repeat(testCase.marks)}b`;
+        expect(highlighted.startsWith("a\u0301")).toBe(true);
+        expect(word.startsWith(highlighted)).toBe(true);
+      }
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("highlights a matched token longer than the snippet rescan span", () => {
+    const { db, project } = setup();
+    try {
+      const thread = createThread(db, noopNotifier, {
+        projectId: project.id,
+        providerId: "codex",
+        title: "Long token thread",
+      });
+      const longToken = "a".repeat(2300);
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: thread.id,
+            sourceKind: "assistant_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: `${"x".repeat(999)} ${longToken} ${"y".repeat(5000)}`,
+          },
+        ],
+      });
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: longToken,
+        limitPerGroup: 20,
+      });
+
+      const match = results.active.results[0]?.matches.find(
+        (candidate) => candidate.sourceKind === "assistant_message",
+      );
+      expect(match).toBeDefined();
+      expect(match?.text.startsWith("…")).toBe(true);
+      expect(match?.highlightRanges.length).toBeGreaterThan(0);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("stops highlighting at the scan limit", () => {
+    const { db, project } = setup();
+    try {
+      const cases = [
+        { needleStart: HIGHLIGHT_SCAN_MAX_CHARS - 9, highlighted: true },
+        { needleStart: HIGHLIGHT_SCAN_MAX_CHARS - 4, highlighted: false },
+      ];
+      for (const [index, testCase] of cases.entries()) {
+        const thread = createThread(db, noopNotifier, {
+          projectId: project.id,
+          providerId: "codex",
+          title: `Scan limit thread ${index}`,
+        });
+        upsertThreadSearchSegments(db, {
+          segments: [
+            {
+              threadId: thread.id,
+              sourceKind: "assistant_message",
+              sourceKey: "event:1",
+              sourceSeq: 1,
+              text: `${"x".repeat(testCase.needleStart - 1)} capneedle ${"y".repeat(100)}`,
+            },
+          ],
+        });
+      }
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: "capneedle",
+        limitPerGroup: 20,
+      });
+
+      const matchesByTitle = new Map(
+        results.active.results.map((result) => [
+          result.thread.title,
+          result.matches.find(
+            (candidate) => candidate.sourceKind === "assistant_message",
+          ),
+        ]),
+      );
+      for (const [index, testCase] of cases.entries()) {
+        const match = matchesByTitle.get(`Scan limit thread ${index}`);
+        expect(match).toBeDefined();
+        expect((match?.highlightRanges.length ?? 0) > 0).toBe(
+          testCase.highlighted,
+        );
+      }
     } finally {
       closeConnection(db);
     }

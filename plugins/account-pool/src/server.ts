@@ -5,6 +5,7 @@ import {
 } from "./retry-contract.js";
 import { modelFamily } from "./quota.js";
 import { modelFamilySchema } from "./contracts.js";
+import { readAntigravityQuota } from "./antigravity-quota.js";
 import { registerUsageSource } from "./usage-source.js";
 import {
   createUpstreamTransport,
@@ -244,6 +245,7 @@ export function createAccountPoolPlugin(
       parentStatus,
       affinity,
       samples,
+      () => readAntigravityQuota(bb.sdk, now),
     );
     const login = new ClaudeOAuthLogin({
       fetch: upstreamFetch,

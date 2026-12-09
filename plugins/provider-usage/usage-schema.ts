@@ -10,6 +10,11 @@ export const usageWindowSchema = z.strictObject({
   kind: z.optional(z.enum(["five-hour", "daily", "weekly", "custom"])),
   label: nonemptyStringSchema,
   usedPercent: z.number(),
+  observedAt: z.optional(z.number().check(z.int(), z.nonnegative())),
+  limitReached: z.optional(z.boolean()),
+  burnRatePercentPerHour: z.optional(
+    z.nullable(z.number().check(z.nonnegative())),
+  ),
   resetsAt: z.nullable(nonemptyStringSchema),
   cost: z.nullable(costSchema),
 });

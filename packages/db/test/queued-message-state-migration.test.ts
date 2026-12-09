@@ -13,6 +13,7 @@ import {
   dropPluginFailureLabelColumns,
   dropQueueWakeColumns,
   dropThreadRolesTable,
+  dropThreadSearchRevision,
   dropThreadRunStateTables,
   dropThreadStatusChangedAtColumn,
   rewindQueuedMessageStateMigration,
@@ -79,6 +80,7 @@ function rewoundDatabase(): {
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
   dropQueueWakeColumns(db);
+  dropThreadSearchRevision(db);
   dropThreadRolesTable(db);
   return { db, targetId: target.id, threadId: thread.id };
 }

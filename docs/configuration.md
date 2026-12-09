@@ -848,7 +848,15 @@ selection), `reasoningCli` (launch-time reasoning flags), `nativeReasoning`
 `{"path": ..., "recursive": true, "ancestors": true}`), `permissionCli`
 (permission-mode launch flags), `supportsManualCompaction` (bb hides
 `/compact` otherwise), `providerUsage`, and `dialect` (`cursor`, `opencode`,
-`omp`, or `grok`).
+`omp`, `grok`, or `antigravity`).
+
+An Antigravity entry named `agy` or one that launches `agy` directly advertises
+subscription usage automatically when its dialect is left unset. Other wrapper
+or registry entries can set `"dialect": "antigravity"`. The usage check runs
+the signed-in machine's `agy` with its native `/usage` command. BB uses the
+configured absolute path for a direct `agy` launch, or PATH for a wrapper.
+The check requires version 1.5.20 and does not pass HTTP proxy settings.
+Set `"providerUsage": false` to hide usage for that entry.
 
 Changes apply immediately, with no restart. A custom agent's command is local
 code execution and only works with a co-located daemon. The `customAcpAgents`
@@ -1686,16 +1694,6 @@ adopt an empty matching section, `bb layer-groups enable-layer D` to reenable a
 deleted layer, and `bb layer-groups export /path/to/export.json` to export data.
 `GSV` selects Studio for adopt and enable-layer.
 
-### Design Wiki plugin
-
-The builtin Design Wiki plugin is disabled on fresh installations. Enable it
-under Settings → Installed plugins or with `bb plugin enable bb--design-wiki`.
-It adds a read-only Design Wiki page that lists and renders a project's critical
-user journeys and requirements from `docs/wiki/src/cujs/*.md` and
-`docs/wiki/src/requirements/*.md` in the project's repository root. It has no
-settings and writes nothing. A page with invalid front matter shows as an error
-row, and a project without `docs/wiki/src` shows an empty state.
-
 ### Workflows plugin
 
 The builtin Workflows plugin is disabled on fresh installations
@@ -2068,3 +2066,11 @@ thread under refs/bb/turn-snapshots/. Ref deletion does not reclaim objects;
 normal Git maintenance handles that later. Capture never runs GC or pruning
 of objects. Non-ignored secrets can become retained Git objects. No restore,
 rewind, provider-native diff change, or automatic flag activation is included.
+
+# Rig manager
+
+The Aleph-only Rig manager plugin defines `rigPath`, `targetPath`, `agentHome`,
+`sourceRoot` and `builtinRoot` in its settings page. Paths refer to the server
+host. The panel reads and diffs the named installation; commands export and apply.
+Apply requires an explicitly named fresh, stopped target. Stock packaging is not
+built yet. See the plugin's `skills/rig-manager/SKILL.md` for commands and limits.

@@ -4,9 +4,12 @@ Shows usage from enabled usage-source plugins in the sidebar. When a location ha
 more than one provider, the card opens on an **All** tab that stacks every provider
 tab's accounts, each marked with its provider icon. Provider tabs use provider icons,
 with each provider's accounts stacked under it. Each account shows its plan and,
-per usage window, a bar, the percent left, the burn rate and the time until reset
-(or "out" with the time until the window runs dry at the current pace). Hover,
-focus or tap a window for the full reset time and burn detail. A sort button orders
+per usage window, a bar, the percent left, an estimated average quota use per
+hour since the cycle began, and the time until reset. An “out” countdown appears
+when that average projects exhaustion before reset. The estimate uses one
+quota reading and its measurement time. Exhausted windows, readings older than
+one hour, elapsed resets, and insufficient data have no rate. Focus, hover or tap
+a window for the reset and estimate details. A sort button orders
 accounts by soonest to run out (the default) or groups them by provider; the choice
 is remembered.
 The card lists account metadata cheaply, then fetches the accounts on the selected
@@ -41,6 +44,13 @@ OpenCode's host-local source reports OpenCode Go subscription limits when a Go
 Console account or API key is configured on the selected machine. Its five-hour, weekly, and monthly
 windows come from Go's usage API. Other providers used through OpenCode and Zen
 pay-as-you-go spending are not included.
+
+Antigravity reports subscription quota through its host's signed-in `agy` CLI.
+Its burn rate compares consecutive readings of the same quota bucket and reset
+window, in percentage points per hour. The server keeps the previous reading
+in memory. An unknown rate means a comparison is unavailable, for example after
+a restart, a quota reset, or a failed collection. Antigravity rates do not
+produce an exhaustion forecast.
 
 Known provider-issued account identities are deduplicated within the selected
 location. Unknown identities are never merged by email. Structured plan and quota

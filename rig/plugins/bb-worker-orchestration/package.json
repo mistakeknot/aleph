@@ -1,0 +1,18 @@
+{
+  "name": "bb-plugin-bb-worker-orchestration",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Worker orchestration guidance for BB rigs.",
+  "engines": {
+    "bb": ">=0.51.0"
+  },
+  "bb": {
+    "name": "BB worker orchestration",
+    "description": "Guidance for authorized BB child workers and their review handoff.",
+    "branding": {
+      "icon": "GitBranch"
+    },
+    "server": "./server.ts"
+  }
+}

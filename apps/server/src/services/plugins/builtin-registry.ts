@@ -146,6 +146,11 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "rig-manager",
+    pluginId: "bb--rig-manager",
+    defaultEnabled: false,
+  },
+  {
     name: "keep-awake",
     pluginId: "keep-awake",
     defaultEnabled: true,
@@ -228,11 +233,6 @@ export const BUILTIN_PLUGINS = [
   {
     name: "layer-groups",
     pluginId: "bb--layer-groups",
-    defaultEnabled: false,
-  },
-  {
-    name: "design-wiki",
-    pluginId: "bb--design-wiki",
     defaultEnabled: false,
   },
   {

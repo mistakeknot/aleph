@@ -8,7 +8,7 @@ describe("prompt cache TTL additive migration", () => {
     const db = new Database(":memory:");
     try {
       const steps = loadMigrationPlan(sourceFolders).steps;
-      const index = steps.findIndex((step) => step.id === "A0017");
+      const index = steps.findIndex((step) => step.id === "A0018");
       expect(index).toBeGreaterThan(0);
       applySteps(db, sourceFolders, steps.slice(0, index));
       db.exec(
@@ -18,6 +18,12 @@ describe("prompt cache TTL additive migration", () => {
         "INSERT INTO threads (id, project_id, provider_id, status, latest_attention_at, created_at, updated_at) VALUES ('existing', 'cache-project', 'claude-code', 'idle', 1, 1, 1)",
       );
       applySteps(db, sourceFolders, steps.slice(index));
+      expect(db.prepare("PRAGMA table_info(thread_search_segments)").all()).toContainEqual(
+        expect.objectContaining({ name: "revision" }),
+      );
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'thread_search_revision_counter'").get()).toEqual({
+        name: "thread_search_revision_counter",
+      });
       expect(
         db
           .prepare(

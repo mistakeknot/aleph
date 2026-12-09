@@ -659,7 +659,7 @@ preceding ceiling, and no Aleph step was added.
 `migration-step-checks.ts` and `legacy-migration-chain.ts`) replaces the single
 Drizzle journal with two namespaces: the frozen upstream folder
 (`drizzle/`, pinned by `drizzle-aleph/frozen-upstream.json`) and the
-fork-owned folder `packages/db/drizzle-aleph/` (`A0001` to `A0016`, ordered by
+fork-owned folder `packages/db/drizzle-aleph/` (`A0001` to `A0017`, ordered by
 `manifest.json`, checked by `step-checks.json`; `A0010` is the event cold tier that
 main carries as upstream-numbered `0152_event_cold_tier`, which the legacy chain
 maps to it). Applied steps are recorded in
@@ -913,3 +913,57 @@ Failure cases:
 
 Design choice: a table keyed by role makes one-holder-per-role true by
 construction, and the generation column gives callers a compare-and-swap token.
+
+### Thread search revision (mk-cst68.4)
+
+Fork-owned `A0017_thread_search_revision` anchors after `0157_thread_run_state`
+and adds an integer `revision` column (default 0) to `thread_search_segments`,
+plus a one-row table, `thread_search_revision_counter`, whose CHECK constraint
+pins the row id to 1. The step seeds that row at 0. Rows that exist before the
+step keep revision 0.
+
+The step also carries two handwritten triggers. Each bumps the counter and
+writes its new value into the touched row's `revision`:
+`thread_search_segments_revision_after_insert` fires on every insert, and
+`thread_search_segments_revision_after_update` fires on an update of any column
+except `revision`, so its own write does not fire it again. The FTS sync
+trigger fires only on updates of `id` or `text`, so the revision write does not
+re-index the row. Drizzle does not generate triggers, so the snapshot does not
+list them. A future step that rebuilds `thread_search_segments` must recreate
+both triggers and the column, and the migration guard refuses an upstream step
+that rebuilds or alters either table.
+
+Why the step exists: the search worker reads matches on a worker thread and the
+main thread checks, before it shows a result, that each matching segment is
+still the one the worker read. The check used the segment's rowid, thread,
+timestamps and text length. SQLite reuses the largest rowid after that row is
+deleted, so a segment deleted and replaced in the same millisecond by another
+segment of the same thread with text of the same length passed the check, and
+the search showed a thread that no longer matched. The check now compares the
+rowid, the thread and the revision, which a reused rowid never repeats. An
+upsert that rewrites a row with unchanged text also gets a new revision, so it
+counts as changed; that errs toward dropping a still-valid result, which the
+next search shows again. Each displayed match is checked the same way: a match
+whose segment revision changed since the worker read it is dropped, so a
+message deleted and re-added with the same text at a new position cannot keep
+the old jump target, and the thread stays listed only if its other evidence
+still holds.
+
+There is no down migration. An older binary refuses a database whose ledger
+lists `A0017`; the way back is the pre-migration backup the runner takes before
+the step, restored with the migration restore command.
+
+Failure cases:
+
+- Before COMMIT: the transaction rolls back, the backup is discarded and the
+  database is unchanged. A retry runs the step again.
+- During COMMIT: SQLite either commits or rolls back whole. The backup is kept
+  for the failed run, so restore it if the database is in doubt.
+- After COMMIT: the step is applied and the ledger row exists. A failure while
+  finalizing the backup or validating history leaves the backup in place and
+  the lock released; the next start sees nothing to do. Restore the backup only
+  if the revision column must be backed out.
+
+Design choice: a database-wide counter in a table, not `max(revision) + 1`,
+because the maximum can fall when the newest row is deleted, and then a reused
+rowid could get back the revision it had before.

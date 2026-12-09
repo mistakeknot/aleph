@@ -17,9 +17,9 @@ function panel(overrides: Partial<PluginNavPanelSlot>): PluginNavPanelSlot {
 
 describe("buildPluginPagePaletteActions", () => {
   it("offers every page except the ones hidden from navigation", () => {
-    const navigate = vi.fn();
+    const activatePanel = vi.fn();
     const actions = buildPluginPagePaletteActions({
-      navigate,
+      activatePanel,
       panels: [
         panel({}),
         panel({
@@ -39,6 +39,6 @@ describe("buildPluginPagePaletteActions", () => {
 
     expect(actions.map((action) => action.title)).toEqual(["Board", "Shown"]);
     actions[0]?.run();
-    expect(navigate).toHaveBeenCalledWith("/plugins/demo/board");
+    expect(activatePanel).toHaveBeenCalledWith("/plugins/demo/board");
   });
 });

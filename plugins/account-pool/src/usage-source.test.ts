@@ -41,6 +41,74 @@ it("omits the failure reason from a healthy usage RPC result", async () => {
   }
 });
 
+it("returns each quota window’s own measurement time and refusal state", async () => {
+  const account = {
+    id: "fixture",
+    provider: "claude",
+    kind: "oauth",
+    accountUuid: null,
+    email: null,
+    label: "Primary",
+    subscriptionType: null,
+    rateLimitTier: null,
+    limitWindows: [
+      {
+        slot: "secondary",
+        windowMinutes: 10_080,
+        utilization: 0.91,
+        resetAt: 1_000,
+        observedAt: 20,
+        status: "rejected",
+      },
+    ],
+    familyWeekly: {
+      sonnet: {
+        utilization: 0.12,
+        resetAt: 2_000,
+        observedAt: 50,
+        status: null,
+      },
+    },
+    observedAt: 123,
+    error: null,
+  };
+  const hub = {
+    status: async () => ({ accounts: [account] }),
+    refreshUsage: vi.fn(async () => undefined),
+  };
+  const host = createFakePluginHost({ pluginId: "pool" });
+  registerUsageSource(host.bb, hub as unknown as AccountPoolHub);
+  try {
+    const result = await host.harness.behavior.callRpc(
+      "provider-usage.v1.getResource",
+      { resourceId: "fixture", refresh: false },
+    );
+    expect(result).toMatchObject({
+      observedAt: 123,
+      usage: {
+        status: "ok",
+        windows: [
+          {
+            id: "secondary",
+            usedPercent: 91,
+            observedAt: 20,
+            limitReached: true,
+          },
+          {
+            id: "weekly:sonnet",
+            usedPercent: 12,
+            observedAt: 50,
+            limitReached: false,
+          },
+        ],
+      },
+    });
+    expect(result).not.toHaveProperty("failureReason");
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});
+
 it.each([
   ["invalid_grant: private upstream detail", "needs_sign_in"],
   ["private upstream connection detail", "unavailable"],

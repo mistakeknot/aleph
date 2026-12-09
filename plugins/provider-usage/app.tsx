@@ -28,15 +28,19 @@ import {
 import { cn } from "@/lib/utils";
 import {
   describeUsageBurn,
+  describeMeasuredUsageBurn,
   formatUsageBurnRate,
   formatUsageDuration,
   formatUsageReset,
   formatUsdCents,
-  sortAccountsByExhaustion,
   usageBarColorClass,
+} from "./usage-format.js";
+import {
+  describeUnavailableUsageBurn,
+  sortAccountsByExhaustion,
   usageBurnRate,
   usageProjectedPercent,
-} from "./usage-format.js";
+} from "./usage-forecast.js";
 import {
   Tooltip,
   TooltipContent,
@@ -306,8 +310,14 @@ function UsageWindow({
 }) {
   const reset = formatUsageReset(window.resetsAt);
   const countdown = formatResetCountdown(window.resetsAt);
-  const burn = usageBurnRate(window, now);
-  const burnSummary = burn === null ? null : describeUsageBurn(burn);
+  const measuredBurn = window.burnRatePercentPerHour;
+  const burn = measuredBurn === undefined ? usageBurnRate(window, now) : null;
+  const burnSummary =
+    measuredBurn !== undefined
+      ? describeMeasuredUsageBurn(measuredBurn)
+      : burn === null
+        ? describeUnavailableUsageBurn(window, now)
+        : describeUsageBurn(burn);
   const projected =
     burn === null ? null : usageProjectedPercent(window, burn, now);
   const usedWidth = Math.max(2, Math.min(100, window.usedPercent));
@@ -383,9 +393,11 @@ function UsageWindow({
             aria-hidden="true"
             className="hidden text-right tabular-nums text-subtle-foreground @[16rem]:block"
           >
-            {burn === null || burn.percentPerHour <= 0
-              ? "—"
-              : formatUsageBurnRate(burn.percentPerHour) + "%/h"}
+            {measuredBurn != null
+              ? formatUsageBurnRate(measuredBurn) + " pp/h"
+              : burn === null || burn.percentPerHour <= 0
+                ? "—"
+                : "≈" + formatUsageBurnRate(burn.percentPerHour) + "%/h"}
           </span>
           <span
             aria-hidden="true"

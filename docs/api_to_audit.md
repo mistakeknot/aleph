@@ -1,5 +1,65 @@
 # APIs To Audit
 
+## Contained plugin installs
+
+`bb.sdk.plugins.experimental_safeguards()` advertises
+`install-containment-v1` where Linux cgroup v2 and a user service manager are
+available. `plugins.startInstall({ source, requestKey })` and `install` opt a
+managed Git/npm install into that contract. Calls without a request key keep
+their existing behavior. The job records request key, deterministic containment
+identity and the starting server PID/start time. Its installer commands and
+build worker run under a dedicated user-manager slice. Containment tracks
+cooperative installer descendants, including late and detached descendants that
+remain in the cgroup. It is not a sandbox or a security boundary. A process
+that leaves its cgroup is not tracked. After callback completion, the job stays
+running/draining while the tracked cgroup is nonempty; an empty or gone cgroup
+does not prove that a process that left it has exited. No timeout releases it.
+
+The safeguard probe includes the server's PID/start time for a durable pre-call
+intent. Pass it as `expectedServer` alongside `requestKey`; a server restart
+between probe and start returns typed 409 `install_server_changed`, starting no
+job. Recovery ignores terminal records from a different server identity and
+still blocks while the original recorded server is alive.
+
+`plugins.installJobs.experimental_inspectContainment({ requestKey, server? })`
+checks kernel containment independently of job history. It permits recovery
+only for empty/gone containment and either a known terminal job or an unknown
+job whose original server exited, matched by PID and start time. Errors stay
+unknown and block recovery. This read does not itself release a caller's host
+lock or barrier. Core install jobs and CLI use this shared path. Stabilization
+requires auditing supported service managers and lifecycle/restart behavior.
+The Plugin Guide documents these SDK surfaces.
+
+## Plugin safeguard detection
+
+`bb.sdk.plugins.experimental_safeguards()` reads the same enforced contract
+advertisement exposed at GET `/api/v1/plugins/safeguards`. The
+`conditional-settings-v1` capability binds `getSettings().digest` to the
+canonical stored map and secret-presence/keyed-content-version markers; clients pass it
+unchanged to `updateSettings({ expectedDigest })`. Stale writes return 409 with
+`plugin_settings_conflict` and perform no writes. Core configuration and SDK
+updates share the server settings store and its per-plugin write lock. The
+CLI carries the digest through `plugin config --json` and
+`--expected-digest`. Stabilization requires auditing persisted-state and secret
+version compatibility across server upgrades. Secret content versions use HMAC
+under a persistent server-held key, avoiding inode and timestamp reuse without
+exposing a dictionary-testable content hash. The Plugin Guide documents it in
+the SDK surface.
+
+## Frozen plugin installs
+
+`bb.sdk.plugins.experimental_safeguards()` reads enforced server contracts
+at GET `/api/v1/plugins/safeguards`. `frozen-lockfile-v1` advertises
+`plugins.install({ source, frozenLockfile: { sha256 } })` and `startInstall`
+support. The digest binds the exact source npm-shrinkwrap.json (preferred) or
+package-lock.json bytes. Missing, changed or stale lockfiles fail before
+registration or loading, lifecycle scripts are suppressed, and artifact-cache
+reuse cannot bypass validation. Path and builtin sources reject the option.
+Core installation and the SDK share this server path; the CLI exposes it with
+`bb plugin install <source> --frozen-lockfile <sha256>`. Stabilization needs
+auditing source formats and lockfile compatibility. The Plugin Guide's SDK
+surface documents the API.
+
 Every public plugin API member ships with an `experimental_` prefix and an
 entry here (see [AGENTS.md](../AGENTS.md), "CLI And Plugin API"). Each entry
 summarizes the API, names where its behavior is documented, and lists what
@@ -1653,6 +1713,32 @@ with this field.
 3. Decide whether branch names and revision expressions should be accepted,
    and confirm error states for unknown SHAs and paths missing at the
    revision.
+
+## Nav panel activation (`PluginNavPanelProps.experimental_activationId`)
+
+The nav panel body receives a positive, renderer-local counter for the most
+recent explicit activation of its panel. It starts absent and advances on
+current-view sidebar activation or a plugin page palette action, even when
+the panel is already open. Passive navigation, pane close, and body
+remounts preserve the counter.
+
+**Core callers.** The stock sidebar navigation model and generated plugin page
+palette actions use the shared plugin panel activation path.
+
+**Audit before stabilizing.** Verify that plugin consumers handle absent and
+previously consumed IDs and that same-route activation survives pane remounts.
+
+## Split sizing discovery (`BbNavigate.experimental_supportsThreadSplitFraction`)
+
+The marker is `true` when `BbNavigate.toThread` accepts `splitFraction` for
+new right splits. Older hosts omit it. Bare `split: true` uses the native
+default size on either host.
+
+**Core callers.** Both plugin navigation entrypoints use
+`openThreadInSplit`, the native action also used by the thread search palette.
+
+**Audit before stabilizing.** Confirm cross-version behavior with a plugin
+that checks the marker on both a supporting host and an older host.
 
 ## Terminal navigation (`BbNavigate.experimental_openTerminal`)
 

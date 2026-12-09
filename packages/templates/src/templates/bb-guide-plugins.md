@@ -28,6 +28,27 @@ under `<bb-data-dir>/plugins/<id>/` (SQLite database, secrets, logs).
                                  git:<url>[@<ref|semver-range>], or
                                  npm:<package>[@<version|tag|range>].
                                  Installs ask for confirmation; --yes skips it.
+                                 --request-key <key> opts a managed git:/npm:
+                                 install into cooperative descendant containment where
+                                 install-containment-v1 is advertised. Keep
+                                 the key and the job's original server identity
+                                 before recovery. Containment tracks cooperative
+                                 installer descendants that remain in the cgroup.
+                                 It is not a sandbox or a security boundary.
+                                 A process that leaves its cgroup is not tracked.
+                                 After callback completion, jobs remain
+                                 running/draining while the tracked cgroup is
+                                 nonempty; empty/gone state does not prove that
+                                 processes that left it have exited.
+                                 --expected-server-pid and
+                                 --expected-server-start-time bind the server
+                                 recorded before a contained install; a changed
+                                 server returns 409 without starting a job.
+                                 --frozen-lockfile <sha256> binds the source's
+                                 npm lockfile bytes and uses frozen dependency
+                                 installation with scripts suppressed. Missing,
+                                 changed or stale locks fail before loading.
+                                 Use an explicit git: or npm: source.
                                  --subdirectory <path> or --plugin <name>
                                  selects one plugin of a multi-plugin
                                  repository; --tag-prefix <prefix> scopes a
@@ -40,6 +61,15 @@ under `<bb-data-dir>/plugins/<id>/` (SQLite database, secrets, logs).
                                  --no-wait starts the job and prints its id
   bb plugin install-jobs         List queued, running, and recently finished
                                  installs (--json for the jobs)
+  bb plugin install-containment <requestKey>
+                                 Inspect the containment independently of job
+                                 history. --server-pid and --server-start-time
+                                 prove the original server exited when job
+                                 history is unknown. Unknown/nonempty state
+                                 never permits recovery; --json keeps evidence.
+  bb plugin safeguards          Read advertised safeguards and, when supported,
+                                 the server PID/start time before recording a
+                                 bootstrap intent (--json for the full result)
   bb plugin cancel-install <job> Cancel an install: a queued job is dropped;
                                  a running job stops its download or build
                                  and installs nothing, unless it already
@@ -80,6 +110,10 @@ under `<bb-data-dir>/plugins/<id>/` (SQLite database, secrets, logs).
                                  previous instance is kept or degraded)
   bb plugin config <id> [set <key> <value> | unset <key>]
                                  Show or change a plugin's declared settings.
+                                 --json includes the server's stored-state
+                                 digest. Pass it to set/unset with
+                                 --expected-digest <digest> to reject stale
+                                 writes with HTTP 409 and keep current values.
                                  Running plugins receive changes live; a
                                  plugin waiting for configuration retries
   bb plugin logs <id> [-n N] [-f]  Print (or follow) a plugin's log
@@ -224,12 +258,6 @@ run. `GSV` selects Studio for adopt and enable-layer.
 must be absolute; relative paths are rejected. An
 unreadable registry blocks apply; preview can show a stored snapshot with an
 error. Owned section renames are preserved.
-
-The builtin Design Wiki plugin is disabled by default. Enable it with
-`bb plugin enable bb--design-wiki`. It adds a read-only Design Wiki page that
-lists and renders a project's critical user journeys and requirements from
-`docs/wiki/src/cujs/*.md` and `docs/wiki/src/requirements/*.md` in the
-project's repository root. It has no settings or commands.
 
 Multi-plugin repositories
 

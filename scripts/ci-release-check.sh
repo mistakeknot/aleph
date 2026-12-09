@@ -21,6 +21,38 @@ set -euo pipefail
 }
 export TZ=UTC
 
+if [[ "${CI_EVENT:-}" == pull_request || -n "${CI_BASE_SHA:-}${CI_HEAD_SHA:-}${CI_MERGE_SHA:-}" ]]; then
+  commit_sha='^[0-9a-f]{40}$'
+  [[ "${CI_BASE_SHA:-}" =~ $commit_sha && "${CI_HEAD_SHA:-}" =~ $commit_sha &&
+     "${CI_MERGE_SHA:-}" =~ $commit_sha && "$CI_MERGE_SHA" == "$CI_SOURCE_SHA" &&
+     "${CI_RECIPE_SHA:-}" =~ $commit_sha ]] || {
+    echo 'fork hunk budget requires admitted PR and recipe revisions' >&2
+    exit 2
+  }
+  if ! merge_with_parents="$(git --no-replace-objects rev-list --parents -n 1 "$CI_MERGE_SHA")" ||
+    [[ "$merge_with_parents" != "$CI_MERGE_SHA $CI_BASE_SHA $CI_HEAD_SHA" ]]; then
+    echo 'fork hunk budget: PR merge parents do not match the admitted base and head' >&2
+    exit 2
+  fi
+  budget_script="$(mktemp --suffix=.mjs)"
+  git --no-replace-objects show "$CI_RECIPE_SHA:scripts/check-fork-hunk-budget.mjs" > "$budget_script" || {
+    echo 'fork hunk budget checker is unavailable at the reviewed recipe revision' >&2
+    exit 2
+  }
+  budget_args=("$CI_BASE_SHA" "$CI_HEAD_SHA")
+  if [[ -n "${CI_FORK_HUNK_BEADS_FILE:-}" ]]; then
+    if ! bead_evidence="$(realpath -e -- "$CI_FORK_HUNK_BEADS_FILE")" ||
+      [[ ! "${CI_PR_NUMBER:-}" =~ ^[1-9][0-9]*$ || ! -f "$bead_evidence" ||
+         "$bead_evidence" == "$(pwd -P)/"* ]]; then
+      echo 'fork hunk budget requires an admitted PR number and bead evidence outside the candidate checkout' >&2
+      exit 2
+    fi
+    budget_args+=("$CI_PR_NUMBER" "$bead_evidence")
+  fi
+  node "$budget_script" "${budget_args[@]}"
+fi
+node --test scripts/fork-hunk-budget.test.mjs
+
 # Reuse the repository's checksum-verified pnpm installer and committed pin.
 pnpm_path_file="$(mktemp)"
 pnpm_env_file="$(mktemp)"

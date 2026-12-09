@@ -8,6 +8,14 @@ description: "Configure or diagnose Account Pooler accounts, authentication, quo
 Use `bb pool` for this plugin's accounts and routes. Inspect current state with
 `bb pool status --json` and `bb pool account list --json` before changing routing.
 Use `bb pool burn --json` to see the share of the weekly pooled quota used in the last hour.
+
+The Settings page and both JSON reports show read-only Google subscription quota
+when the primary host has the existing `acp-agy` provider configured. The
+`antigravity` report uses the same native CLI observations as Provider usage.
+Each bucket reports its remaining percent, reset, sample age, and measured
+percentage points per hour. The rate is null before comparable samples or
+when the reading is stale. This does not add a Google routing account.
+
 Use `bb pool --help` for available commands.
 
 Use `bb pool exec -- codex ...` or `bb pool exec -- claude ...` when a tool
@@ -41,8 +49,8 @@ still point at the daemon user's real home and Claude configuration directory;
 other credentials stored in files there are outside this guarantee. This is
 the same home/configuration boundary used by dispatch.sh today.
 
-Tool-capable launches require Linux, a verified Claude Code 2.1.323 or 2.1.327 release,
-working socat and ripgrep executables, and a successful bubblewrap user/PID/network
+Legacy tool-capable launches require Linux, a verified Claude Code 2.1.323 or
+2.1.327 release, working socat and ripgrep executables, and a successful bubblewrap user/PID/network
 namespace probe with nested user namespaces disabled. Unknown versions fail
 closed until verified. The check runs before passing a pool token to Claude;
 probe failures return a fixed error without subprocess output. This version's
@@ -121,10 +129,10 @@ and positional prompts, and require prompt-file as the only input source. Stage
 everything the seat reads beneath cwd. Input-format overrides, partial-message and
 session-ID flags remain refused; budgeted usage-wrapper execution is separate.
 
-The restricted profile qualifies exactly Claude Code 2.1.325 or 2.1.327 on Linux with the
-required capabilities and isolation dependencies. Legacy tool-capable seats
-qualify exactly 2.1.323 or 2.1.327. See the reference's re-verification procedure
-before adding a release. From 2.1.327, scrubbing forces the default permission
+The restricted profile qualifies exactly Claude Code 2.1.325, 2.1.327, or
+2.1.337 on Linux with the required capabilities and isolation dependencies.
+Legacy tool-capable seats qualify exactly 2.1.323 or 2.1.327. See the reference's
+re-verification procedure before adding a release. From 2.1.327, scrubbing forces the default permission
 mode; legacy pooled callers must declare `--allowedTools` explicitly for tools
 that need permission. Restricted model-visible tools are confined
 to their working directories and cannot read process/device files; the host

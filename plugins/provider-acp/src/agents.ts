@@ -66,6 +66,11 @@ export function customAcpAgentDefinition(
   agent: CustomAcpAgent,
   shipped?: AcpAgentDefinition,
 ): AcpAgentDefinition {
+  const dialect =
+    agent.dialect ??
+    (agent.id === "agy" || /(^|[\\/])agy(?:\.exe)?$/u.test(agent.command)
+      ? "antigravity"
+      : undefined);
   const nativeSkillRoots =
     agent.nativeSkillRoots ?? shipped?.launch.nativeSkillRoots;
   return {
@@ -90,8 +95,10 @@ export function customAcpAgentDefinition(
         ? {}
         : { permissionCli: agent.permissionCli }),
     },
-    ...(agent.providerUsage ? { providerUsage: true } : {}),
-    ...(agent.dialect === undefined ? {} : { dialect: agent.dialect }),
+    ...((agent.providerUsage ?? dialect === "antigravity")
+      ? { providerUsage: true }
+      : {}),
+    ...(dialect === undefined ? {} : { dialect }),
     ...(shipped?.nativeRootsResolver === undefined
       ? {}
       : { nativeRootsResolver: shipped.nativeRootsResolver }),

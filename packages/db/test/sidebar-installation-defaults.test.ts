@@ -19,6 +19,7 @@ import {
   dropPluginFailureLabelColumns,
   dropQueueWakeColumns,
   dropThreadRolesTable,
+  dropThreadSearchRevision,
   dropThreadRunStateTables,
   dropThreadStatusChangedAtColumn,
   dropQueuedMessageEditHeldUntilColumn,
@@ -124,6 +125,7 @@ describe.each(["project", "thread", "preference"] as const)(
           dropThreadRunStateTables(db);
           dropPluginFailureLabelColumns(db);
           dropQueueWakeColumns(db);
+          dropThreadSearchRevision(db);
           dropThreadRolesTable(db);
           db.$client
             .prepare("DELETE FROM __drizzle_migrations WHERE created_at >= ?")

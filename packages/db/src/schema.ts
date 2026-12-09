@@ -851,6 +851,7 @@ export const threadSearchSegments = sqliteTable(
     text: text("text").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    revision: integer("revision").notNull().default(0),
   },
   (table) => [
     uniqueIndex("thread_search_segments_source_idx").on(
@@ -861,6 +862,20 @@ export const threadSearchSegments = sqliteTable(
     index("thread_search_segments_thread_source_seq_idx").on(
       table.threadId,
       table.sourceSeq,
+    ),
+  ],
+);
+
+export const threadSearchRevisionCounter = sqliteTable(
+  "thread_search_revision_counter",
+  {
+    id: integer("id").primaryKey(),
+    value: integer("value").notNull(),
+  },
+  (table) => [
+    check(
+      "thread_search_revision_counter_singleton_check",
+      sql`${table.id} = 1`,
     ),
   ],
 );

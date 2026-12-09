@@ -103,9 +103,15 @@
     },
     {
       "id": "A0017",
-      "file": "A0017_thread_prompt_cache_ttl.sql",
+      "file": "A0017_thread_search_revision.sql",
       "after": "0157_thread_run_state",
       "when": 1794642257434
+    },
+    {
+      "id": "A0018",
+      "file": "A0018_thread_prompt_cache_ttl.sql",
+      "after": "A0017",
+      "when": 1794642257435
     }
   ]
 }

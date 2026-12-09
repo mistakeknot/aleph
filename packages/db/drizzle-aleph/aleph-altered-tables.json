@@ -9,6 +9,8 @@
     "thread_redirects",
     "thread_roles",
     "thread_search_learned_selections",
+    "thread_search_revision_counter",
+    "thread_search_segments",
     "threads",
     "transfer_entries",
     "transfer_events",
