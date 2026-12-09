@@ -4,6 +4,7 @@ import {
   dropPluginFailureLabelColumns,
   dropQueueWakeColumns,
   dropThreadRolesTable,
+  dropThreadSearchRevision,
   dropThreadRunStateTables,
   restoreDiffViewedFilesTable,
 } from "./helpers/rewind.js";
@@ -19,6 +20,7 @@ function databaseBeforeHandoff(
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
   dropQueueWakeColumns(db);
+  dropThreadSearchRevision(db);
   dropThreadRolesTable(db);
   db.$client.pragma("foreign_keys = OFF");
   const insert = db.$client.prepare(
@@ -31,7 +33,7 @@ function databaseBeforeHandoff(
     .run(handoffMigrationWhen);
   db.$client
     .prepare(
-      "DELETE FROM __bb_migration_ledger WHERE tag IN (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "DELETE FROM __bb_migration_ledger WHERE tag IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .run(
       "0151_hand_diff_viewed_files_to_git_plugin",
@@ -43,6 +45,7 @@ function databaseBeforeHandoff(
       "0157_thread_run_state",
       "A0015",
       "A0016",
+      "A0017",
     );
   return db;
 }

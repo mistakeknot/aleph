@@ -28,6 +28,7 @@ import {
   sql,
   type SQL,
 } from "drizzle-orm";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import type {
   JsonObject,
   ReasoningLevel,
@@ -72,6 +73,7 @@ const THREAD_SEARCH_HIGHLIGHT_WINDOW_OVERLAP_SLACK_CHARS = 64;
 const THREAD_SEARCH_HIGHLIGHT_SCAN_MAX_CHARS = 262_144;
 const THREAD_SEARCH_SEGMENT_READ_MAX_CHARS =
   THREAD_SEARCH_HIGHLIGHT_SCAN_MAX_CHARS + 8192;
+const threadSearchSqlDialect = new SQLiteSyncDialect();
 
 type ThreadWhere = SQL | undefined;
 
@@ -136,6 +138,13 @@ export interface ThreadSearchResults {
   archived: ThreadSearchResultGroup;
 }
 
+export interface ThreadSearchStats {
+  allTokenSegmentCount: number | null;
+  longestTokenLength: number;
+  shortestTokenLength: number;
+  tokenCount: number;
+}
+
 export interface SearchThreadsWithPendingInteractionStateArgs {
   query: string;
   limitPerGroup: number;
@@ -144,6 +153,8 @@ export interface SearchThreadsWithPendingInteractionStateArgs {
    * The first of these that matches the query leads its group.
    */
   learnedThreadIds?: readonly string[];
+  prefetchedRows?: readonly ThreadSearchMatchRow[];
+  onStats?: (stats: ThreadSearchStats) => void;
 }
 
 export interface UpsertThreadTitleSearchSegmentsArgs {
@@ -175,24 +186,53 @@ interface ListThreadSearchMatchRowsArgs {
   allTokensMatchQuery: string;
   anyTokenMatchQuery: string;
   learnedThreadIds: readonly string[];
+  includeTokenEvidence?: boolean;
   limitPerGroup: number;
   tokenMatchQueries: readonly string[];
 }
 
-interface ThreadSearchMatchRow {
+export interface ThreadSearchMatchRow {
+  allTokenSegmentCount: number;
   archived: number;
   segmentOrder: number;
+  revision: number;
+  segmentRowid: number;
   sourceKind: string;
   sourceSeq: number | null;
   text: string;
   threadId: string;
   threadOrder: number;
+  tokenEvidence?: string | null;
   total: number;
 }
 
+export interface PreparedThreadSearchQuery {
+  longestTokenLength: number;
+  params: readonly unknown[];
+  shortestTokenLength: number;
+  sql: string;
+  tokenCount: number;
+}
+
 interface HydrateThreadSearchGroupArgs {
+  archived?: boolean;
+  currentSegments?: ReadonlyMap<number, CurrentThreadSearchSegment>;
   rows: readonly ThreadSearchMatchRow[];
+  staleThreadIds?: ReadonlySet<string>;
   tokens: readonly string[];
+}
+
+interface CurrentThreadSearchSegment {
+  revision: number;
+  sourceKind: string;
+  text: string;
+  threadId: string;
+}
+
+interface ThreadSearchEvidenceFingerprint {
+  revision: number;
+  segmentRowid: number;
+  threadId: string;
 }
 
 interface ThreadSearchSnippet {
@@ -284,7 +324,10 @@ export function upsertThreadSearchSegments(
 
 export function upsertThreadSearchSegmentBatch(
   db: ThreadWriteConnection,
-  args: { segments: readonly UpsertThreadSearchSegmentInput[]; updatedAt: number },
+  args: {
+    segments: readonly UpsertThreadSearchSegmentInput[];
+    updatedAt: number;
+  },
 ): void {
   const segments = args.segments.flatMap((segment) => {
     const text = capThreadSearchSegmentText(
@@ -969,7 +1012,7 @@ function normalizeThreadSearchHighlightText(text: string): {
   const originalStarts: number[] = [];
   const originalEnds: number[] = [];
 
-  for (let index = 0; index < text.length; ) {
+  for (let index = 0; index < text.length;) {
     const codePoint = text.codePointAt(index);
     if (codePoint === undefined) {
       break;
@@ -1193,10 +1236,30 @@ function buildThreadSearchSnippet(args: {
   };
 }
 
-function listThreadSearchMatchRows(
-  db: DbConnection,
+function computeThreadSearchTokenStats(tokens: readonly string[]): {
+  longestTokenLength: number;
+  shortestTokenLength: number;
+  tokenCount: number;
+} {
+  if (tokens.length === 0) {
+    return { longestTokenLength: 0, shortestTokenLength: 0, tokenCount: 0 };
+  }
+  let shortestTokenLength = Infinity;
+  let longestTokenLength = 0;
+  for (const token of tokens) {
+    if (token.length < shortestTokenLength) shortestTokenLength = token.length;
+    if (token.length > longestTokenLength) longestTokenLength = token.length;
+  }
+  return {
+    longestTokenLength,
+    shortestTokenLength,
+    tokenCount: tokens.length,
+  };
+}
+
+function buildThreadSearchMatchRowsSql(
   args: ListThreadSearchMatchRowsArgs,
-): ThreadSearchMatchRow[] {
+): SQL {
   const tokenThreadSelects = args.tokenMatchQueries.map(
     (matchQuery) => sql`
       SELECT DISTINCT s.thread_id AS threadId
@@ -1215,6 +1278,34 @@ function listThreadSearchMatchRows(
           ),
           sql` `,
         )} END`;
+  const tokenEvidenceCte =
+    args.includeTokenEvidence === true
+      ? sql`thread_token_evidence AS MATERIALIZED (
+          SELECT
+            limited_threads.threadId AS threadId,
+            json_array(${sql.join(
+              args.tokenMatchQueries.map(
+                (matchQuery) => sql`json((
+                  SELECT ${threadSearchEvidenceFingerprintExpression()}
+                  FROM thread_search_segments
+                  WHERE thread_search_segments.thread_id = limited_threads.threadId
+                    AND thread_search_segments.rowid IN (
+                      SELECT rowid FROM thread_search_segments_fts
+                      WHERE thread_search_segments_fts MATCH ${matchQuery}
+                    )
+                  LIMIT 1
+                ))`,
+              ),
+              sql`, `,
+            )}) AS tokenEvidence
+          FROM limited_threads
+        ),`
+      : sql``;
+  const tokenEvidenceColumn =
+    args.includeTokenEvidence === true
+      ? sql`(SELECT tokenEvidence FROM thread_token_evidence
+          WHERE thread_token_evidence.threadId = ranked_segments.threadId) AS tokenEvidence,`
+      : sql``;
   const matchesAllTokensFirst =
     args.tokenMatchQueries.length > 1
       ? sql`thread_search_segments.rowid IN (
@@ -1222,7 +1313,7 @@ function listThreadSearchMatchRows(
         ) DESC,`
       : sql``;
 
-  return db.all<ThreadSearchMatchRow>(sql`
+  return sql`
     WITH all_token_segments AS MATERIALIZED (
       SELECT rowid AS segmentRowid
       FROM thread_search_segments_fts
@@ -1288,6 +1379,7 @@ function listThreadSearchMatchRows(
       FROM ordered_threads
       WHERE threadOrder <= ${args.limitPerGroup}
     ),
+    ${tokenEvidenceCte}
     ranked_segments AS (
       SELECT
         limited_threads.archived AS archived,
@@ -1303,6 +1395,7 @@ function listThreadSearchMatchRows(
         ${isTitleSegment} AS isTitle,
         thread_search_segments.source_kind AS sourceKind,
         thread_search_segments.source_seq AS sourceSeq,
+        thread_search_segments.revision AS revision,
         thread_search_segments.rowid AS segmentRowid,
         thread_search_segments.thread_id AS threadId
       FROM thread_search_segments
@@ -1318,23 +1411,214 @@ function listThreadSearchMatchRows(
       threadOrder,
       total,
       segmentOrder,
+      segmentRowid,
+      revision,
       sourceKind,
       sourceSeq,
-      (SELECT CASE
-          WHEN ranked_segments.isTitle = 1 THEN text
-          WHEN length(substr(text, 1, ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS}))
-            = ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS}
-            THEN substr(text, 1, ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS})
-          ELSE text
-        END
+      (SELECT COUNT(*) FROM all_token_segments) AS allTokenSegmentCount,
+      (SELECT ${threadSearchSegmentTextExpression()}
        FROM thread_search_segments
        WHERE rowid = ranked_segments.segmentRowid) AS text,
+      ${tokenEvidenceColumn}
       threadId
     FROM ranked_segments
     WHERE isTitle = 1
       OR segmentOrder <= ${THREAD_SEARCH_MESSAGE_MATCHES_PER_THREAD}
     ORDER BY archived ASC, threadOrder ASC, isTitle DESC, segmentOrder ASC
-  `);
+  `;
+}
+
+export function prepareThreadSearchQuery(
+  args: Pick<
+    SearchThreadsWithPendingInteractionStateArgs,
+    "learnedThreadIds" | "limitPerGroup" | "query"
+  >,
+): PreparedThreadSearchQuery | null {
+  const tokens = listThreadSearchQueryTokens(args.query);
+  const tokenMatchQueries = listThreadSearchTokenMatchQueries(tokens);
+  const anyTokenMatchQuery =
+    buildThreadSearchAnyTokenMatchQuery(tokenMatchQueries);
+  if (anyTokenMatchQuery === null) {
+    return null;
+  }
+  const limitPerGroup = Math.min(
+    Math.max(args.limitPerGroup, 1),
+    THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
+  );
+  const compiled = threadSearchSqlDialect.sqlToQuery(
+    buildThreadSearchMatchRowsSql({
+      allTokensMatchQuery: tokenMatchQueries.join(" AND "),
+      anyTokenMatchQuery,
+      includeTokenEvidence: true,
+      learnedThreadIds: args.learnedThreadIds ?? [],
+      limitPerGroup,
+      tokenMatchQueries,
+    }),
+  );
+  return {
+    ...computeThreadSearchTokenStats(tokens),
+    params: compiled.params,
+    sql: compiled.sql,
+  };
+}
+
+function listThreadSearchMatchRows(
+  db: DbConnection,
+  args: ListThreadSearchMatchRowsArgs,
+): ThreadSearchMatchRow[] {
+  return db.all<ThreadSearchMatchRow>(buildThreadSearchMatchRowsSql(args));
+}
+
+function threadSearchSegmentTextExpression(): SQL {
+  return sql`CASE
+    WHEN thread_search_segments.source_kind IN ('title', 'title_fallback')
+      THEN thread_search_segments.text
+    WHEN length(substr(thread_search_segments.text, 1, ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS}))
+      = ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS}
+      THEN substr(thread_search_segments.text, 1, ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS})
+    ELSE thread_search_segments.text
+  END`;
+}
+
+function threadSearchEvidenceFingerprintExpression(): SQL {
+  return sql`json_array(
+    thread_search_segments.rowid,
+    thread_search_segments.thread_id,
+    thread_search_segments.revision
+  )`;
+}
+
+function parseThreadSearchEvidence(
+  value: string | null | undefined,
+  expectedCount: number,
+): ThreadSearchEvidenceFingerprint[] | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== expectedCount) {
+    return null;
+  }
+  const fingerprints: ThreadSearchEvidenceFingerprint[] = [];
+  for (const entry of parsed) {
+    if (!Array.isArray(entry) || entry.length !== 3) {
+      return null;
+    }
+    const [segmentRowid, threadId, revision] = entry;
+    if (
+      typeof segmentRowid !== "number" ||
+      typeof threadId !== "string" ||
+      typeof revision !== "number"
+    ) {
+      return null;
+    }
+    fingerprints.push({ revision, segmentRowid, threadId });
+  }
+  return fingerprints;
+}
+
+function listStaleThreadSearchThreadIds(
+  db: DbConnection,
+  rows: readonly ThreadSearchMatchRow[],
+  tokenCount: number,
+): Set<string> {
+  const stale = new Set<string>();
+  const evidenceByThreadId = new Map<string, ThreadSearchEvidenceFingerprint[]>();
+  for (const row of rows) {
+    if (stale.has(row.threadId) || evidenceByThreadId.has(row.threadId)) {
+      continue;
+    }
+    const evidence = parseThreadSearchEvidence(row.tokenEvidence, tokenCount);
+    if (evidence === null) {
+      stale.add(row.threadId);
+    } else {
+      evidenceByThreadId.set(row.threadId, evidence);
+    }
+  }
+  const segmentRowids = [
+    ...new Set(
+      [...evidenceByThreadId.values()].flatMap((evidence) =>
+        evidence.map((fingerprint) => fingerprint.segmentRowid),
+      ),
+    ),
+  ];
+  if (segmentRowids.length === 0) {
+    return stale;
+  }
+  const current = new Map(
+    db
+      .all<ThreadSearchEvidenceFingerprint>(
+        sql`SELECT
+          thread_search_segments.rowid AS segmentRowid,
+          thread_search_segments.thread_id AS threadId,
+          thread_search_segments.revision AS revision
+        FROM thread_search_segments
+        WHERE thread_search_segments.rowid IN (
+          SELECT value FROM json_each(${JSON.stringify(segmentRowids)})
+        )`,
+      )
+      .map((row) => [row.segmentRowid, row]),
+  );
+  for (const [threadId, evidence] of evidenceByThreadId) {
+    const holds = evidence.every((fingerprint) => {
+      const currentFingerprint = current.get(fingerprint.segmentRowid);
+      return (
+        currentFingerprint !== undefined &&
+        fingerprint.threadId === threadId &&
+        currentFingerprint.threadId === threadId &&
+        currentFingerprint.revision === fingerprint.revision
+      );
+    });
+    if (!holds) {
+      stale.add(threadId);
+    }
+  }
+  return stale;
+}
+
+function listCurrentThreadSearchSegments(
+  db: DbConnection,
+  rows: readonly ThreadSearchMatchRow[],
+): Map<number, CurrentThreadSearchSegment> {
+  if (rows.length === 0) {
+    return new Map();
+  }
+  const segmentRowids = [...new Set(rows.map((row) => row.segmentRowid))];
+  const current = db.all<CurrentThreadSearchSegment & { segmentRowid: number }>(
+    sql`SELECT
+      rowid AS segmentRowid,
+      revision,
+      source_kind AS sourceKind,
+      ${threadSearchSegmentTextExpression()} AS text,
+      thread_id AS threadId
+    FROM thread_search_segments
+    WHERE rowid IN (SELECT value FROM json_each(${JSON.stringify(segmentRowids)}))`,
+  );
+  return new Map(
+    current.map(({ segmentRowid, ...segment }) => [segmentRowid, segment]),
+  );
+}
+
+function isCurrentThreadSearchRow(
+  row: ThreadSearchMatchRow,
+  currentSegments: ReadonlyMap<number, CurrentThreadSearchSegment> | undefined,
+): boolean {
+  if (currentSegments === undefined) {
+    return true;
+  }
+  const current = currentSegments.get(row.segmentRowid);
+  return (
+    current !== undefined &&
+    current.revision === row.revision &&
+    current.threadId === row.threadId &&
+    current.sourceKind === row.sourceKind &&
+    current.text === row.text
+  );
 }
 
 function hydrateThreadSearchGroup(
@@ -1353,6 +1637,9 @@ function hydrateThreadSearchGroup(
     if (!seenThreadIds.has(row.threadId)) {
       seenThreadIds.add(row.threadId);
       threadIds.push(row.threadId);
+    }
+    if (!isCurrentThreadSearchRow(row, args.currentSegments)) {
+      continue;
     }
     const matches = matchesByThreadId.get(row.threadId) ?? [];
     const sourceKind = threadSearchSourceKindSchema.parse(row.sourceKind);
@@ -1383,16 +1670,36 @@ function hydrateThreadSearchGroup(
   );
 
   const results: ThreadSearchResult[] = [];
+  let dropped = 0;
   for (const threadId of threadIds) {
     const thread = threadsById.get(threadId);
     const matches = matchesByThreadId.get(threadId);
-    if (thread === undefined || matches === undefined) {
+    if (
+      thread === undefined ||
+      matches === undefined ||
+      args.staleThreadIds?.has(threadId) === true
+    ) {
+      dropped += 1;
+      continue;
+    }
+    if (
+      args.archived !== undefined &&
+      ((thread.archivedAt !== null) !== args.archived ||
+        thread.visibility !== "visible")
+    ) {
+      dropped += 1;
       continue;
     }
     results.push({ thread, matches });
   }
 
-  return { total: firstRow.total, results };
+  return {
+    total:
+      args.archived === undefined
+        ? firstRow.total
+        : Math.max(results.length, firstRow.total - dropped),
+    results,
+  };
 }
 
 export function searchThreadsWithPendingInteractionState(
@@ -1404,6 +1711,12 @@ export function searchThreadsWithPendingInteractionState(
   const anyTokenMatchQuery =
     buildThreadSearchAnyTokenMatchQuery(tokenMatchQueries);
   if (anyTokenMatchQuery === null) {
+    args.onStats?.({
+      allTokenSegmentCount: null,
+      longestTokenLength: 0,
+      shortestTokenLength: 0,
+      tokenCount: 0,
+    });
     return {
       active: { total: 0, results: [] },
       archived: { total: 0, results: [] },
@@ -1414,20 +1727,46 @@ export function searchThreadsWithPendingInteractionState(
     THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
   );
 
-  const rows = listThreadSearchMatchRows(db, {
-    allTokensMatchQuery: tokenMatchQueries.join(" AND "),
-    anyTokenMatchQuery,
-    learnedThreadIds: args.learnedThreadIds ?? [],
-    limitPerGroup,
-    tokenMatchQueries,
+  const rows =
+    args.prefetchedRows ??
+    listThreadSearchMatchRows(db, {
+      allTokensMatchQuery: tokenMatchQueries.join(" AND "),
+      anyTokenMatchQuery,
+      learnedThreadIds: args.learnedThreadIds ?? [],
+      limitPerGroup,
+      tokenMatchQueries,
+    });
+
+  args.onStats?.({
+    allTokenSegmentCount: rows[0]?.allTokenSegmentCount ?? null,
+    ...computeThreadSearchTokenStats(tokens),
   });
+
+  const currentSegments =
+    args.prefetchedRows === undefined
+      ? undefined
+      : listCurrentThreadSearchSegments(db, args.prefetchedRows);
+  const staleThreadIds =
+    args.prefetchedRows === undefined
+      ? undefined
+      : listStaleThreadSearchThreadIds(
+          db,
+          args.prefetchedRows,
+          tokenMatchQueries.length,
+        );
 
   return {
     active: hydrateThreadSearchGroup(db, {
+      ...(currentSegments === undefined ? {} : { currentSegments }),
+      ...(staleThreadIds === undefined ? {} : { staleThreadIds }),
+      ...(args.prefetchedRows === undefined ? {} : { archived: false }),
       tokens,
       rows: rows.filter((row) => row.archived === 0),
     }),
     archived: hydrateThreadSearchGroup(db, {
+      ...(currentSegments === undefined ? {} : { currentSegments }),
+      ...(staleThreadIds === undefined ? {} : { staleThreadIds }),
+      ...(args.prefetchedRows === undefined ? {} : { archived: true }),
       tokens,
       rows: rows.filter((row) => row.archived === 1),
     }),
