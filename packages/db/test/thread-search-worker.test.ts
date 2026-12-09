@@ -1140,6 +1140,123 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
+  it("keeps worker rows whose text holds an embedded NUL character", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const thread = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Nul thread",
+      });
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: "Ledger needle\u0000 after the nul",
+          },
+        ],
+      });
+      const prepared = prepareThreadSearchQuery({
+        limitPerGroup: 20,
+        query: "ledger needle",
+      });
+      if (prepared === null) throw new Error("expected a prepared search");
+      const rows = db.$client
+        .prepare(prepared.sql)
+        .all(...prepared.params) as ThreadSearchMatchRow[];
+
+      const fromWorkerRows = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        prefetchedRows: rows,
+        query: "ledger needle",
+      });
+      const onMainThread = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        query: "ledger needle",
+      });
+      expect(
+        fromWorkerRows.active.results.map((entry) => entry.thread.id),
+      ).toEqual([thread.id]);
+      expect(fromWorkerRows).toEqual(onMainThread);
+    });
+  });
+
+  it("drops a worker thread when the only match for one search term is removed or edited after the worker read it", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const seed = (title: string, texts: readonly string[]) => {
+        const thread = createThread(db, noopNotifier, {
+          projectId,
+          providerId: "codex",
+          title,
+        });
+        upsertThreadSearchSegments(db, {
+          segments: texts.map((text, index) => ({
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: `event:${index + 1}`,
+            sourceSeq: index + 1,
+            text,
+          })),
+          updatedAt: 1_000,
+        });
+        return thread;
+      };
+      const removed = seed("First", ["ledger alpha", "needle beta"]);
+      const editedSameMillisecond = seed("Second", [
+        "ledger alpha",
+        "needle beta",
+      ]);
+      const untouched = seed("Third", ["ledger alpha", "needle beta"]);
+      const prepared = prepareThreadSearchQuery({
+        limitPerGroup: 20,
+        query: "ledger needle",
+      });
+      if (prepared === null) throw new Error("expected a prepared search");
+      const rows = db.$client
+        .prepare(prepared.sql)
+        .all(...prepared.params) as ThreadSearchMatchRow[];
+      expect(rows[0]?.total).toBe(3);
+
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: removed.id,
+            sourceKind: "user_message",
+            sourceKey: "event:2",
+            sourceSeq: 2,
+            text: "",
+          },
+          {
+            threadId: editedSameMillisecond.id,
+            sourceKind: "user_message",
+            sourceKey: "event:2",
+            sourceSeq: 2,
+            text: "ledger beta",
+          },
+        ],
+        updatedAt: 1_000,
+      });
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        prefetchedRows: rows,
+        query: "ledger needle",
+      });
+      expect(results.active.results.map((entry) => entry.thread.id)).toEqual([
+        untouched.id,
+      ]);
+      expect(results.active.total).toBe(1);
+      expect(
+        searchThreadsWithPendingInteractionState(db, {
+          limitPerGroup: 20,
+          query: "ledger needle",
+        }).active.results.map((entry) => entry.thread.id),
+      ).toEqual([untouched.id]);
+    });
+  });
+
   it("cancels a search when its AbortSignal has already aborted", async () => {
     await withFileDatabase(async ({ db, projectId }) => {
       createThread(db, noopNotifier, {
