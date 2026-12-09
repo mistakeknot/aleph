@@ -300,7 +300,7 @@ export function createThreadSearchWorker(
   };
 
   const settleAllPending = (
-    outcome: { kind: "shutdown" } | { kind: "unavailable" },
+    outcome: { kind: "busy" } | { kind: "shutdown" } | { kind: "unavailable" },
   ): void => {
     const entries = [
       ...(inFlight === null ? [] : [inFlight]),
@@ -439,19 +439,20 @@ export function createThreadSearchWorker(
         settleAllPending({ kind: "shutdown" });
         return;
       }
-      settleAllPending({ kind: "unavailable" });
-      logger.warn(
-        {
-          code,
-          errorCode: failureCode,
-          restartInMs: ready ? restartDelayMs : null,
-        },
-        "Thread search worker exited; falling back to main-thread search until it restarts",
-      );
       if (!ready) {
         disabled = true;
+        settleAllPending({ kind: "unavailable" });
+        logger.warn(
+          { code, errorCode: failureCode, restartInMs: null },
+          "Thread search worker failed before becoming ready; falling back to main-thread search",
+        );
         return;
       }
+      settleAllPending({ kind: "busy" });
+      logger.warn(
+        { code, errorCode: failureCode, restartInMs: restartDelayMs },
+        "Thread search worker exited; answering searches busy until it restarts",
+      );
       restartTimer = setTimeout(() => {
         restartTimer = null;
         if (stopping !== null || disabled || workerPath === null) return;
@@ -480,7 +481,7 @@ export function createThreadSearchWorker(
         return Promise.resolve({ kind: "unavailable" });
       }
       if (worker === null && restartTimer !== null) {
-        return Promise.resolve({ kind: "unavailable" });
+        return Promise.resolve({ kind: "busy" });
       }
       if (queryArgs.signal?.aborted) {
         return Promise.resolve({ kind: "cancelled" });
@@ -542,8 +543,8 @@ export function createThreadSearchWorker(
         let timeout: NodeJS.Timeout | undefined;
         const deadline = new Promise<void>((settle) => {
           timeout = setTimeout(() => {
-            current.unref();
             void current.terminate();
+            current.unref();
             settle();
           }, stopTimeoutMs);
         });

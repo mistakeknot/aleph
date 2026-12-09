@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdtempSync,
@@ -6,9 +8,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createConnection, type DbConnection } from "../src/connection.js";
 import { upsertHost } from "../src/data/hosts.js";
 import { createProject } from "../src/data/projects.js";
@@ -170,10 +172,14 @@ const handshakeWorkerSource = String.raw`
 const nativeBlockWorkerSource = String.raw`
   "use strict";
   const { execFileSync } = require("node:child_process");
-  const { parentPort } = require("node:worker_threads");
+  const { parentPort, workerData } = require("node:worker_threads");
   parentPort.on("message", (message) => {
     if (message.type !== "query") return;
-    execFileSync(process.execPath, ["-e", "setTimeout(() => {}, 3000)"]);
+    execFileSync(process.execPath, [
+      "-e",
+      "require('node:fs').writeFileSync(process.argv[1], 'started'); setTimeout(() => {}, 3000)",
+      workerData.path + ".started",
+    ]);
     parentPort.postMessage({ type: "result", id: message.id, rows: [] });
   });
   parentPort.postMessage({ type: "ready" });
@@ -407,9 +413,9 @@ describe("createThreadSearchWorker", () => {
     },
   );
 
-  it("falls back after a worker crash and restarts after the configured delay", async () => {
+  it("answers busy after a worker crash without running search on the main thread and restarts after the configured delay", async () => {
     await withFileDatabase(async ({ db, projectId }) => {
-      const crashThread = createThread(db, noopNotifier, {
+      createThread(db, noopNotifier, {
         projectId,
         providerId: "codex",
         title: "Crashme recovery thread",
@@ -460,16 +466,35 @@ describe("createThreadSearchWorker", () => {
           beforeCrash.results.active.results.map((entry) => entry.thread.id),
         ).toEqual([healthyThread.id]);
 
-        const onCrash = await searchThreadsOffMainThread(db, {
-          query: "crashme",
-          limitPerGroup: 20,
-          worker,
-        });
-        expect(onCrash.cancelled).toBe(false);
-        expect(onCrash.execution).toBe("main");
-        expect(
-          onCrash.results.active.results.map((entry) => entry.thread.id),
-        ).toEqual([crashThread.id]);
+        const prepare = vi.spyOn(db.$client, "prepare");
+        const crashSearches = await Promise.all([
+          searchThreadsOffMainThread(db, {
+            query: "crashme",
+            limitPerGroup: 20,
+            worker,
+          }),
+          searchThreadsOffMainThread(db, {
+            query: "crashme",
+            limitPerGroup: 20,
+            worker,
+          }),
+          searchThreadsOffMainThread(db, {
+            query: "recovery",
+            limitPerGroup: 20,
+            worker,
+          }),
+        ]);
+        for (const onCrash of crashSearches) {
+          expect(onCrash).toMatchObject({
+            cancelled: false,
+            execution: "worker",
+            rejected: "busy",
+            results: {
+              active: { total: 0, results: [] },
+              archived: { total: 0, results: [] },
+            },
+          });
+        }
         expect(logger.warnings).toHaveLength(1);
         expect(logger.warnings[0]?.fields).toMatchObject({
           restartInMs: 60,
@@ -480,7 +505,12 @@ describe("createThreadSearchWorker", () => {
           limitPerGroup: 20,
           worker,
         });
-        expect(duringCooldown.execution).toBe("main");
+        expect(duringCooldown).toMatchObject({
+          execution: "worker",
+          rejected: "busy",
+        });
+        expect(prepare).not.toHaveBeenCalled();
+        prepare.mockRestore();
 
         await expect
           .poll(async () => {
@@ -702,7 +732,7 @@ describe("createThreadSearchWorker", () => {
   });
 
   it("stops within the deadline when the worker is stuck in a native call", async () => {
-    await withFileDatabase(async ({ db }) => {
+    await withFileDatabase(async ({ db, path }) => {
       const worker = createThreadSearchWorker({
         logger: new CapturingLogger(),
         stopTimeoutMs: 100,
@@ -713,7 +743,7 @@ describe("createThreadSearchWorker", () => {
         params: [],
         sql: "stuck",
       });
-      await delay(200);
+      await waitForFile(`${path}.started`);
 
       const startedAt = Date.now();
       await worker.stop();
@@ -722,7 +752,51 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
-  it("answers running and waiting searches with unavailable when the worker exits", async () => {
+  it("lets the process exit on its own after stopping a worker stuck in a native call", async () => {
+    await withFileDatabase(async ({ path }) => {
+      const connectionUrl = new URL("../src/connection.ts", import.meta.url)
+        .href;
+      const workerUrl = new URL(
+        "../src/thread-search-worker.ts",
+        import.meta.url,
+      ).href;
+      const script = join(dirname(path), "stop-and-exit.mjs");
+      writeFileSync(
+        script,
+        `import { existsSync } from "node:fs";
+          import { setTimeout as delay } from "node:timers/promises";
+          import { createConnection } from ${JSON.stringify(connectionUrl)};
+          import { createThreadSearchWorker } from ${JSON.stringify(workerUrl)};
+          const path = ${JSON.stringify(path)};
+          const db = createConnection(path);
+          const worker = createThreadSearchWorker({
+            logger: { warn() {} },
+            stopTimeoutMs: 100,
+            workerSource: ${JSON.stringify(nativeBlockWorkerSource)},
+          });
+          void worker.query({ database: db.$client, params: [], sql: "stuck" });
+          while (!existsSync(path + ".started")) await delay(5);
+          await worker.stop();
+          db.$client.close();
+          const stoppedAt = Date.now();
+          process.on("exit", () => {
+            process.stdout.write(String(Date.now() - stoppedAt));
+          });`,
+      );
+      const child = spawn(process.execPath, ["--import", "tsx", script], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += String(chunk);
+      });
+      const [exitCode] = await once(child, "close");
+      expect(exitCode).toBe(0);
+      expect(Number(output)).toBeLessThan(1_000);
+    });
+  }, 15_000);
+
+  it("answers running and waiting searches with busy when the worker exits", async () => {
     await withFileDatabase(async ({ db }) => {
       const logger = new CapturingLogger();
       const worker = createThreadSearchWorker({
@@ -736,8 +810,8 @@ describe("createThreadSearchWorker", () => {
         await delay(10);
         const waiting = scripted(worker, db, "waiting", 0);
 
-        await expect(crashing).resolves.toEqual({ kind: "unavailable" });
-        await expect(waiting).resolves.toEqual({ kind: "unavailable" });
+        await expect(crashing).resolves.toEqual({ kind: "busy" });
+        await expect(waiting).resolves.toEqual({ kind: "busy" });
         expect(logger.warnings).toHaveLength(1);
         expect(logger.warnings[0]?.fields).toEqual({
           code: 1,
@@ -780,10 +854,10 @@ describe("createThreadSearchWorker", () => {
       });
       await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
       await expect(scripted(worker, db, "crash", 0)).resolves.toEqual({
-        kind: "unavailable",
+        kind: "busy",
       });
       await expect(scripted(worker, db, "backoff", 0)).resolves.toEqual({
-        kind: "unavailable",
+        kind: "busy",
       });
 
       const startedAt = Date.now();

@@ -145,6 +145,41 @@ describe("executeThreadSearch telemetry and execution", () => {
     }
   });
 
+  it("counts response building in the measured search duration", async () => {
+    const db = createMigratedConnection();
+    const { infoLogs, logger } = createCapturingLogger();
+    try {
+      const projectId = seedProject(db);
+      createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Timed response needle",
+      });
+      const steps: string[] = [];
+      const search = await executeThreadSearch(
+        { db, logger },
+        {
+          buildResponse: (results) => {
+            steps.push("build");
+            return results.active.total;
+          },
+          limitPerGroup: 20,
+          now: () => {
+            steps.push("clock");
+            return steps.length === 1 ? 0 : 400;
+          },
+          query: "timed response",
+        },
+      );
+
+      expect(steps).toEqual(["clock", "build", "clock"]);
+      expect(search.response).toBe(1);
+      expect(infoLogs[0]?.fields).toMatchObject({ durationMs: 400 });
+    } finally {
+      db.$client.close();
+    }
+  });
+
   it("does not log searches faster than 250 ms", async () => {
     const db = createMigratedConnection();
     const { infoLogs, logger } = createCapturingLogger();

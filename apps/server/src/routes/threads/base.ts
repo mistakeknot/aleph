@@ -76,10 +76,7 @@ import { handleThreadOwnershipChange } from "../../services/threads/thread-owner
 import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
 import { applyThreadSessionOptionPatch } from "../../services/threads/thread-session-options.js";
 import { emitPluginThreadDeleted } from "../../services/plugins/plugin-thread-events.js";
-import {
-  executeThreadSearch,
-  threadSearchFailure,
-} from "../../services/threads/thread-search.js";
+import { executeThreadSearch } from "../../services/threads/thread-search.js";
 
 function parseThreadIncludes(query: ThreadGetQuery): Set<ThreadIncludeOption> {
   const includes = new Set<ThreadIncludeOption>();
@@ -368,23 +365,18 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     }
     const limitPerGroup = parseSearchLimitPerGroup(query.limitPerGroup);
     const search = await executeThreadSearch(deps, {
+      buildResponse: (results) => buildThreadSearchResponse(deps, results),
       limitPerGroup,
       query: searchQuery,
       signal: context.req.raw.signal,
     });
-    if (search.cancelled) {
+    if (search.response === null) {
       return context.json({
         active: { total: 0, results: [] },
         archived: { total: 0, results: [] },
       } satisfies ThreadSearchResponse);
     }
-    let response: ThreadSearchResponse;
-    try {
-      response = buildThreadSearchResponse(deps, search.results);
-    } catch (error) {
-      throw threadSearchFailure(deps, error);
-    }
-    return context.json(response);
+    return context.json(search.response);
   });
 
   post(routes.recordSearchSelection, (context, payload) => {

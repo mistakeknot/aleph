@@ -25,13 +25,19 @@ export interface SlowThreadSearchLogFields {
   totalMatchCount: number;
 }
 
-export interface ExecuteThreadSearchArgs {
+export type ThreadSearchResults = SearchThreadsOffMainThreadResult["results"];
+
+export interface ExecuteThreadSearchArgs<TResponse = never> {
+  buildResponse?: (results: ThreadSearchResults) => TResponse;
   limitPerGroup: number;
   now?: () => number;
   query: string;
   signal?: AbortSignal;
   slowThresholdMs?: number;
 }
+
+export type ExecutedThreadSearch<TResponse> =
+  SearchThreadsOffMainThreadResult & { response: TResponse | null };
 
 export type ThreadSearchDeps = Pick<
   AppDeps,
@@ -59,10 +65,10 @@ function roundDurationMs(durationMs: number): number {
   return Math.round(durationMs * 10) / 10;
 }
 
-export async function executeThreadSearch(
+export async function executeThreadSearch<TResponse = never>(
   deps: ThreadSearchDeps,
-  args: ExecuteThreadSearchArgs,
-): Promise<SearchThreadsOffMainThreadResult> {
+  args: ExecuteThreadSearchArgs<TResponse>,
+): Promise<ExecutedThreadSearch<TResponse>> {
   const clock = args.now ?? (() => performance.now());
   const thresholdMs =
     args.slowThresholdMs ?? SLOW_THREAD_SEARCH_LOG_THRESHOLD_MS;
@@ -100,6 +106,15 @@ export async function executeThreadSearch(
     );
   }
 
+  let response: TResponse | null = null;
+  if (!search.cancelled && args.buildResponse !== undefined) {
+    try {
+      response = args.buildResponse(search.results);
+    } catch (error) {
+      throw threadSearchFailure(deps, error);
+    }
+  }
+
   const durationMs = clock() - startedAt;
   if (!search.cancelled && durationMs >= thresholdMs) {
     const fields: SlowThreadSearchLogFields = {
@@ -119,5 +134,5 @@ export async function executeThreadSearch(
     deps.logger.info(fields, "Slow thread search");
   }
 
-  return search;
+  return { ...search, response };
 }
