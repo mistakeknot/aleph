@@ -1331,6 +1331,82 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
+  it("drops a stale message match but keeps the thread when the same text returns at a new seq in a reused rowid", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const thread = createThread(db, noopNotifier, {
+        projectId,
+        providerId: "codex",
+        title: "Needle notes",
+      });
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: "needle beta",
+          },
+        ],
+        updatedAt: 1_000,
+      });
+      const prepared = prepareThreadSearchQuery({
+        limitPerGroup: 20,
+        query: "needle",
+      });
+      if (prepared === null) throw new Error("expected a prepared search");
+      const rows = db.$client
+        .prepare(prepared.sql)
+        .all(...prepared.params) as ThreadSearchMatchRow[];
+      expect(rows.map((row) => row.sourceSeq)).toContain(1);
+      const messageRowid = (
+        db.$client
+          .prepare(
+            "SELECT rowid AS value FROM thread_search_segments WHERE thread_id = ? AND source_key = 'event:1'",
+          )
+          .get(thread.id) as { value: number }
+      ).value;
+
+      db.$client
+        .prepare("DELETE FROM thread_search_segments WHERE rowid = ?")
+        .run(messageRowid);
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:2",
+            sourceSeq: 2,
+            text: "needle beta",
+          },
+        ],
+        updatedAt: 1_000,
+      });
+      expect(
+        db.$client
+          .prepare(
+            "SELECT rowid AS value FROM thread_search_segments WHERE thread_id = ? AND source_key = 'event:2'",
+          )
+          .get(thread.id),
+      ).toEqual({ value: messageRowid });
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        prefetchedRows: rows,
+        query: "needle",
+      });
+      expect(results.active.results.map((entry) => entry.thread.id)).toEqual([
+        thread.id,
+      ]);
+      expect(
+        results.active.results[0]?.matches.map((match) => match.sourceSeq),
+      ).not.toContain(1);
+      expect(
+        results.active.results[0]?.matches.map((match) => match.sourceKind),
+      ).toEqual(["title"]);
+    });
+  });
+
   it("gives every inserted or updated search segment a new revision", async () => {
     await withFileDatabase(async ({ db, projectId }) => {
       const thread = createThread(db, noopNotifier, {

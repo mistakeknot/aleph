@@ -195,6 +195,7 @@ export interface ThreadSearchMatchRow {
   allTokenSegmentCount: number;
   archived: number;
   segmentOrder: number;
+  revision: number;
   segmentRowid: number;
   sourceKind: string;
   sourceSeq: number | null;
@@ -222,6 +223,7 @@ interface HydrateThreadSearchGroupArgs {
 }
 
 interface CurrentThreadSearchSegment {
+  revision: number;
   sourceKind: string;
   text: string;
   threadId: string;
@@ -1393,6 +1395,7 @@ function buildThreadSearchMatchRowsSql(
         ${isTitleSegment} AS isTitle,
         thread_search_segments.source_kind AS sourceKind,
         thread_search_segments.source_seq AS sourceSeq,
+        thread_search_segments.revision AS revision,
         thread_search_segments.rowid AS segmentRowid,
         thread_search_segments.thread_id AS threadId
       FROM thread_search_segments
@@ -1409,6 +1412,7 @@ function buildThreadSearchMatchRowsSql(
       total,
       segmentOrder,
       segmentRowid,
+      revision,
       sourceKind,
       sourceSeq,
       (SELECT COUNT(*) FROM all_token_segments) AS allTokenSegmentCount,
@@ -1588,6 +1592,7 @@ function listCurrentThreadSearchSegments(
   const current = db.all<CurrentThreadSearchSegment & { segmentRowid: number }>(
     sql`SELECT
       rowid AS segmentRowid,
+      revision,
       source_kind AS sourceKind,
       ${threadSearchSegmentTextExpression()} AS text,
       thread_id AS threadId
@@ -1609,6 +1614,7 @@ function isCurrentThreadSearchRow(
   const current = currentSegments.get(row.segmentRowid);
   return (
     current !== undefined &&
+    current.revision === row.revision &&
     current.threadId === row.threadId &&
     current.sourceKind === row.sourceKind &&
     current.text === row.text

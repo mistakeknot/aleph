@@ -943,7 +943,11 @@ the search showed a thread that no longer matched. The check now compares the
 rowid, the thread and the revision, which a reused rowid never repeats. An
 upsert that rewrites a row with unchanged text also gets a new revision, so it
 counts as changed; that errs toward dropping a still-valid result, which the
-next search shows again.
+next search shows again. Each displayed match is checked the same way: a match
+whose segment revision changed since the worker read it is dropped, so a
+message deleted and re-added with the same text at a new position cannot keep
+the old jump target, and the thread stays listed only if its other evidence
+still holds.
 
 There is no down migration. An older binary refuses a database whose ledger
 lists `A0017`; the way back is the pre-migration backup the runner takes before
