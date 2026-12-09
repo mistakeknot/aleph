@@ -194,6 +194,7 @@ export interface ThreadSearchMatchRow {
   allTokenSegmentCount: number;
   archived: number;
   segmentOrder: number;
+  segmentRowid: number;
   sourceKind: string;
   sourceSeq: number | null;
   text: string;
@@ -212,8 +213,15 @@ export interface PreparedThreadSearchQuery {
 
 interface HydrateThreadSearchGroupArgs {
   archived?: boolean;
+  currentSegments?: ReadonlyMap<number, CurrentThreadSearchSegment>;
   rows: readonly ThreadSearchMatchRow[];
   tokens: readonly string[];
+}
+
+interface CurrentThreadSearchSegment {
+  sourceKind: string;
+  text: string;
+  threadId: string;
 }
 
 interface ThreadSearchSnippet {
@@ -1362,6 +1370,7 @@ function buildThreadSearchMatchRowsSql(
       threadOrder,
       total,
       segmentOrder,
+      segmentRowid,
       sourceKind,
       sourceSeq,
       (SELECT COUNT(*) FROM all_token_segments) AS allTokenSegmentCount,
@@ -1422,6 +1431,51 @@ function listThreadSearchMatchRows(
   return db.all<ThreadSearchMatchRow>(buildThreadSearchMatchRowsSql(args));
 }
 
+function readThreadSearchSegmentTextExpression(): SQL {
+  return sql`CASE
+    WHEN source_kind IN ('title', 'title_fallback') THEN text
+    ELSE substr(text, 1, ${THREAD_SEARCH_SEGMENT_READ_MAX_CHARS})
+  END`;
+}
+
+function listCurrentThreadSearchSegments(
+  db: DbConnection,
+  rows: readonly ThreadSearchMatchRow[],
+): Map<number, CurrentThreadSearchSegment> {
+  if (rows.length === 0) {
+    return new Map();
+  }
+  const segmentRowids = [...new Set(rows.map((row) => row.segmentRowid))];
+  const current = db.all<CurrentThreadSearchSegment & { segmentRowid: number }>(
+    sql`SELECT
+      rowid AS segmentRowid,
+      source_kind AS sourceKind,
+      ${readThreadSearchSegmentTextExpression()} AS text,
+      thread_id AS threadId
+    FROM thread_search_segments
+    WHERE rowid IN (SELECT value FROM json_each(${JSON.stringify(segmentRowids)}))`,
+  );
+  return new Map(
+    current.map(({ segmentRowid, ...segment }) => [segmentRowid, segment]),
+  );
+}
+
+function isCurrentThreadSearchRow(
+  row: ThreadSearchMatchRow,
+  currentSegments: ReadonlyMap<number, CurrentThreadSearchSegment> | undefined,
+): boolean {
+  if (currentSegments === undefined) {
+    return true;
+  }
+  const current = currentSegments.get(row.segmentRowid);
+  return (
+    current !== undefined &&
+    current.threadId === row.threadId &&
+    current.sourceKind === row.sourceKind &&
+    current.text === row.text
+  );
+}
+
 function hydrateThreadSearchGroup(
   db: DbConnection,
   args: HydrateThreadSearchGroupArgs,
@@ -1438,6 +1492,9 @@ function hydrateThreadSearchGroup(
     if (!seenThreadIds.has(row.threadId)) {
       seenThreadIds.add(row.threadId);
       threadIds.push(row.threadId);
+    }
+    if (!isCurrentThreadSearchRow(row, args.currentSegments)) {
+      continue;
     }
     const matches = matchesByThreadId.get(row.threadId) ?? [];
     const sourceKind = threadSearchSourceKindSchema.parse(row.sourceKind);
@@ -1536,13 +1593,20 @@ export function searchThreadsWithPendingInteractionState(
     ...computeThreadSearchTokenStats(tokens),
   });
 
+  const currentSegments =
+    args.prefetchedRows === undefined
+      ? undefined
+      : listCurrentThreadSearchSegments(db, args.prefetchedRows);
+
   return {
     active: hydrateThreadSearchGroup(db, {
+      ...(currentSegments === undefined ? {} : { currentSegments }),
       ...(args.prefetchedRows === undefined ? {} : { archived: false }),
       tokens,
       rows: rows.filter((row) => row.archived === 0),
     }),
     archived: hydrateThreadSearchGroup(db, {
+      ...(currentSegments === undefined ? {} : { currentSegments }),
       ...(args.prefetchedRows === undefined ? {} : { archived: true }),
       tokens,
       rows: rows.filter((row) => row.archived === 1),

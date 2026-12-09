@@ -845,6 +845,101 @@ describe("createThreadSearchWorker", () => {
     });
   });
 
+  it("keeps answering busy and backs off when a replacement worker fails before it is ready", async () => {
+    await withFileDatabase(async ({ db, path }) => {
+      const failFlag = `${path}.fail-init`;
+      const logger = new CapturingLogger();
+      const worker = createThreadSearchWorker({
+        logger,
+        restartDelayMs: 50,
+        workerSource:
+          String.raw`
+          if (require("node:fs").existsSync(
+            require("node:worker_threads").workerData.path + ".fail-init",
+          )) {
+            process.exit(3);
+          }
+        ` + scriptedWorkerSource,
+      });
+      const prepare = vi.spyOn(db.$client, "prepare");
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        writeFileSync(failFlag, "");
+        await expect(scripted(worker, db, "crash", 0)).resolves.toEqual({
+          kind: "busy",
+        });
+        const deadline = Date.now() + 5_000;
+        while (logger.warnings.length < 3 && Date.now() < deadline) {
+          await expect(scripted(worker, db, "backoff", 0)).resolves.toEqual({
+            kind: "busy",
+          });
+          await delay(20);
+        }
+        expect(
+          logger.warnings
+            .slice(0, 3)
+            .map((warning) => Reflect.get(warning.fields, "restartInMs")),
+        ).toEqual([50, 100, 200]);
+
+        rmSync(failFlag);
+        let outcome: ThreadSearchQueryOutcome<ScriptedRow> = { kind: "busy" };
+        const recoverBy = Date.now() + 5_000;
+        while (outcome.kind === "busy" && Date.now() < recoverBy) {
+          await delay(25);
+          outcome = await scripted(worker, db, "recovered", 0);
+        }
+        expect(outcome).toEqual({
+          kind: "rows",
+          rows: [{ label: "recovered", count: 1 }],
+        });
+        expect(
+          logger.warnings.some((warning) =>
+            warning.message.includes("main-thread search"),
+          ),
+        ).toBe(false);
+        expect(prepare).not.toHaveBeenCalled();
+      } finally {
+        prepare.mockRestore();
+        await worker.stop();
+      }
+    });
+  });
+
+  it("caps waiting callers including coalesced ones and frees a slot when one aborts", async () => {
+    await withFileDatabase(async ({ db }) => {
+      const worker = createThreadSearchWorker({
+        logger: new CapturingLogger(),
+        maxPendingCallers: 3,
+        workerSource: scriptedWorkerSource,
+      });
+      try {
+        await expectRows(scripted(worker, db, "warmup", 0), "warmup", 1);
+        const controller = new AbortController();
+        const first = scripted(worker, db, "shared", 300);
+        const second = scripted(worker, db, "shared", 300);
+        const aborted = scripted(worker, db, "shared", 300, controller.signal);
+
+        await expect(scripted(worker, db, "shared", 300)).resolves.toEqual({
+          kind: "busy",
+        });
+        await expect(scripted(worker, db, "other", 0)).resolves.toEqual({
+          kind: "busy",
+        });
+
+        controller.abort();
+        await expect(aborted).resolves.toEqual({ kind: "cancelled" });
+        const replacement = scripted(worker, db, "shared", 300);
+
+        await expectRows(first, "shared", 2);
+        await expectRows(second, "shared", 2);
+        await expectRows(replacement, "shared", 2);
+        await expectRows(scripted(worker, db, "after", 0), "after", 3);
+      } finally {
+        await worker.stop();
+      }
+    });
+  });
+
   it("stops promptly during restart backoff and does not restart", async () => {
     await withFileDatabase(async ({ db }) => {
       const worker = createThreadSearchWorker({
@@ -955,6 +1050,93 @@ describe("createThreadSearchWorker", () => {
       ]);
       expect(results.active.total).toBe(1);
       expect(results.archived).toEqual({ total: 0, results: [] });
+    });
+  });
+
+  it("drops worker rows whose message text was edited or removed after the worker read them", async () => {
+    await withFileDatabase(async ({ db, projectId }) => {
+      const seed = (title: string, texts: readonly string[]) => {
+        const thread = createThread(db, noopNotifier, {
+          projectId,
+          providerId: "codex",
+          title,
+        });
+        upsertThreadSearchSegments(db, {
+          segments: texts.map((text, index) => ({
+            threadId: thread.id,
+            sourceKind: "user_message",
+            sourceKey: `event:${index + 1}`,
+            sourceSeq: index + 1,
+            text,
+          })),
+        });
+        return thread;
+      };
+      const edited = seed("First", ["Ledger needle before the edit"]);
+      const removed = seed("Second", ["Ledger needle that gets removed"]);
+      const partial = seed("Third", [
+        "Ledger needle that stays",
+        "Ledger needle removed later",
+      ]);
+      const untouched = seed("Fourth", ["Ledger needle untouched"]);
+      const prepared = prepareThreadSearchQuery({
+        limitPerGroup: 20,
+        query: "ledger needle",
+      });
+      if (prepared === null) throw new Error("expected a prepared search");
+      const rows = db.$client
+        .prepare(prepared.sql)
+        .all(...prepared.params) as ThreadSearchMatchRow[];
+      expect(rows[0]?.total).toBe(4);
+
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: edited.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: "Ledger needle after the edit",
+          },
+          {
+            threadId: removed.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: "",
+          },
+          {
+            threadId: partial.id,
+            sourceKind: "user_message",
+            sourceKey: "event:2",
+            sourceSeq: 2,
+            text: "",
+          },
+        ],
+      });
+
+      const results = searchThreadsWithPendingInteractionState(db, {
+        limitPerGroup: 20,
+        prefetchedRows: rows,
+        query: "ledger needle",
+      });
+      const matchTexts = new Map(
+        results.active.results.map((entry) => [
+          entry.thread.id,
+          entry.matches.map((match) => match.text),
+        ]),
+      );
+      expect(matchTexts).toEqual(
+        new Map([
+          [partial.id, ["Ledger needle that stays"]],
+          [untouched.id, ["Ledger needle untouched"]],
+        ]),
+      );
+      expect(results.active.total).toBe(2);
+      const shown = JSON.stringify(results);
+      expect(shown).not.toContain("before the edit");
+      expect(shown).not.toContain("gets removed");
+      expect(shown).not.toContain("removed later");
     });
   });
 

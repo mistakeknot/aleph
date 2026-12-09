@@ -13,8 +13,10 @@ import {
 } from "./data/threads.js";
 
 export const THREAD_SEARCH_WORKER_RESTART_DELAY_MS = 10_000;
+export const THREAD_SEARCH_WORKER_MAX_RESTART_DELAY_MS = 300_000;
 const THREAD_SEARCH_WORKER_STOP_TIMEOUT_MS = 5_000;
 export const THREAD_SEARCH_WORKER_MAX_QUEUED = 4;
+export const THREAD_SEARCH_WORKER_MAX_PENDING_CALLERS = 16;
 
 const threadSearchWorkerSource = String.raw`
 "use strict";
@@ -102,6 +104,7 @@ export interface ThreadSearchWorker {
 export interface CreateThreadSearchWorkerArgs {
   busyTimeoutMs?: number;
   logger: ThreadSearchWorkerLogger;
+  maxPendingCallers?: number;
   maxQueued?: number;
   restartDelayMs?: number;
   stopTimeoutMs?: number;
@@ -258,15 +261,29 @@ export function createThreadSearchWorker(
   let workerPath: string | null = null;
   let workerReady = false;
   let disabled = false;
+  let everReady = false;
+  let failedRestarts = 0;
   let restartTimer: NodeJS.Timeout | null = null;
   let stopping: Promise<void> | null = null;
   const maxQueued = Math.max(
     0,
     Math.trunc(args.maxQueued ?? THREAD_SEARCH_WORKER_MAX_QUEUED),
   );
+  const maxPendingCallers = Math.max(
+    1,
+    Math.trunc(
+      args.maxPendingCallers ?? THREAD_SEARCH_WORKER_MAX_PENDING_CALLERS,
+    ),
+  );
   let nextRequestId = 1;
   let inFlight: PendingQuery | null = null;
   const waiting: PendingQuery[] = [];
+
+  const countPendingCallers = (): number =>
+    waiting.reduce(
+      (count, entry) => count + entry.waiters.size,
+      inFlight?.waiters.size ?? 0,
+    );
 
   const dispatch = (entry: PendingQuery): void => {
     if (worker === null || !workerReady || entry.dispatched) return;
@@ -389,6 +406,20 @@ export function createThreadSearchWorker(
     }
   };
 
+  const scheduleRestart = (): number => {
+    const delayMs = Math.min(
+      restartDelayMs * 2 ** failedRestarts,
+      Math.max(restartDelayMs, THREAD_SEARCH_WORKER_MAX_RESTART_DELAY_MS),
+    );
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (stopping !== null || disabled || workerPath === null) return;
+      spawn(workerPath);
+    }, delayMs);
+    restartTimer.unref();
+    return delayMs;
+  };
+
   const spawn = (dbPath: string): Worker | null => {
     let current: Worker;
     try {
@@ -401,9 +432,18 @@ export function createThreadSearchWorker(
         },
       });
     } catch (error) {
+      const errorCode = safeThreadSearchErrorCode(error);
+      if (everReady) {
+        failedRestarts += 1;
+        logger.warn(
+          { errorCode, restartInMs: scheduleRestart() },
+          "Thread search worker failed to restart; answering searches busy until it restarts",
+        );
+        return null;
+      }
       disabled = true;
       logger.warn(
-        { errorCode: safeThreadSearchErrorCode(error) },
+        { errorCode },
         "Thread search worker failed to start; falling back to main-thread search",
       );
       return null;
@@ -423,6 +463,8 @@ export function createThreadSearchWorker(
       }
       if (message.type === "ready") {
         ready = true;
+        everReady = true;
+        failedRestarts = 0;
       } else if (message.type === "init_failed") {
         failureCode = "WORKER_INIT_FAILED";
       }
@@ -439,7 +481,7 @@ export function createThreadSearchWorker(
         settleAllPending({ kind: "shutdown" });
         return;
       }
-      if (!ready) {
+      if (!ready && !everReady) {
         disabled = true;
         settleAllPending({ kind: "unavailable" });
         logger.warn(
@@ -449,16 +491,13 @@ export function createThreadSearchWorker(
         return;
       }
       settleAllPending({ kind: "busy" });
+      if (!ready) {
+        failedRestarts += 1;
+      }
       logger.warn(
-        { code, errorCode: failureCode, restartInMs: restartDelayMs },
+        { code, errorCode: failureCode, restartInMs: scheduleRestart() },
         "Thread search worker exited; answering searches busy until it restarts",
       );
-      restartTimer = setTimeout(() => {
-        restartTimer = null;
-        if (stopping !== null || disabled || workerPath === null) return;
-        spawn(workerPath);
-      }, restartDelayMs);
-      restartTimer.unref();
     });
     return current;
   };
@@ -487,6 +526,9 @@ export function createThreadSearchWorker(
         return Promise.resolve({ kind: "cancelled" });
       }
 
+      if (countPendingCallers() >= maxPendingCallers) {
+        return Promise.resolve({ kind: "busy" });
+      }
       const key = `${queryArgs.sql}\u0000${JSON.stringify(queryArgs.params)}`;
       let entry = findEntry(key);
       if (entry === undefined) {
@@ -496,7 +538,9 @@ export function createThreadSearchWorker(
         if (worker === null) {
           workerPath = dbPath;
           if (spawn(dbPath) === null) {
-            return Promise.resolve({ kind: "unavailable" });
+            return Promise.resolve({
+              kind: restartTimer === null ? "unavailable" : "busy",
+            });
           }
         }
         entry = {
