@@ -13,6 +13,7 @@ phase can stay fully offline.
   path inside the cache, plus the three hosts provisioning may contact.
 - `provision.mjs` fetches and verifies the archives. With `--verify` it only
   checks an existing cache and uses no network.
+- `lib.sh` holds the path and environment checks both scripts share.
 - `provision.sh` runs the provisioning phase.
 - `run.sh` runs the test phase.
 - `packages/scripts/test/qualification-artifacts.test.mjs` fails when the
@@ -30,12 +31,19 @@ scripts/qualification/provision.sh /abs/cache
 - Runs `provision.mjs` in its own systemd user unit. It refuses to run as
   root.
 - The cache directory must be a plain absolute path: letters, digits, `.`,
-  `_`, `-` and `/`, with no `.` or `..` component.
+  `_`, `-` and `/`, with no `.` or `..` component, at least two levels below
+  `/`, with no symlink anywhere in it, and owned by the user running the
+  script. Repeated or trailing slashes are folded away first.
 - The unit unsets every variable the user manager would pass in
   (`UnsetEnvironment=`), and then starts `provision.mjs` with an environment
   that is empty apart from `PATH` and `HOME`.
   `provision.mjs` also refuses to fetch if a variable whose name looks like a
   credential is set.
+- The script reads the user manager's variable names again after the unit
+  ends, and fails if any name appeared in between, because a variable added
+  while the unit started was not unset. This narrows the race but cannot
+  close it: a variable added and removed again inside that window is not
+  seen.
 - The filesystem is read-only except the cache directory (`ProtectSystem=strict`,
   `ProtectHome=read-only`, `ReadWritePaths=` the cache, and read-only empty
   `/tmp` and `/var/tmp`).
@@ -76,17 +84,44 @@ The script does the following:
    - `@electron/get` reads `$XDG_CACHE_HOME/electron/<hash>/`, where the
      hash is the sha256 of the release directory URL. It checks the archive
      against Electron's bundled checksums before use.
-3. Creates a short private `TMPDIR` (`/tmp/aq.XXXXXX`, mode 0700) and removes
-   it when the run ends. A Unix socket path must fit in 108 bytes, and a long
+3. Creates a short private directory (`/tmp/aq.XXXXXX`, mode 0700), mounts it
+   at `/tmp/aq` inside the unit as `TMPDIR`, and removes it when the run
+   ends. A Unix socket path must fit in 108 bytes, and a long
    `TMPDIR` breaks the tests that bind sockets under it.
 4. Runs the command in a systemd user unit with:
    - `PrivateNetwork=yes`: loopback only, no DNS;
    - `CPUAffinity=0-7`;
    - `Nice=19`;
    - idle IO scheduling;
+   - its own empty `/tmp` (`PrivateTmp=yes`) with only the run's `TMPDIR`
+     mounted in, so `xvfb-run` puts its X socket there and the host's X and
+     other sockets under `/tmp` are out of reach;
+   - an empty read-only `/run`, which hides the host's resolver socket, the
+     system and session buses and everything under `/run/user`;
+   - empty read-only `/var`, `/srv`, `/mnt`, `/media` and `/opt`, and its own
+     empty `/dev/shm`, so sockets and shared memory the host keeps there are
+     out of reach;
+   - an empty `/home` (`ProtectHome=tmpfs`) with only the checkout and the
+     run's `HOME` mounted back;
    - every variable from the user manager unset, and an environment limited
-     to `PATH`, `HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `CI` and `LANG` (plus
-     `DISPLAY` and `XAUTHORITY` from `xvfb-run`).
+     to `PATH`, `HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `CI`, `LANG` and the two
+     pnpm settings below (plus `DISPLAY` and `XAUTHORITY` from `xvfb-run`);
+   - `npm_config_manage_package_manager_versions=false` and
+     `npm_config_package_manager_strict_version=true`: pnpm does not try to
+     download the version named in `packageManager`, and stops unless it is
+     exactly that version. The guest must already have that pnpm on `PATH`,
+     outside `/home`, `/tmp`, `/run`, `/var`, `/srv`, `/mnt`, `/media` and
+     `/opt`, which the unit hides.
+
+The checkout and the run directory must pass the same path checks as the
+cache directory, and neither may be under `/tmp`, `/var/tmp` or `/run`, which
+the unit replaces. As in provisioning, the script fails if the user manager
+gained a variable while the unit started.
+
+Both scripts stop their unit if they exit early or receive `SIGHUP`, `SIGINT`
+or `SIGTERM`, and `run.sh` then removes the run's `HOME` and `TMPDIR`. A
+`SIGKILL` cannot be trapped: after one, the unit runs on until its command
+ends, and its directories stay behind.
 
 The script adds no timeout and changes none. Test timeouts stay as the suite
 defines them.
