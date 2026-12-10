@@ -96,5 +96,14 @@
     "rowDeltas": {
       "thread_search_revision_counter": 1
     }
+  },
+  "A0018": {
+    "writesTables": [
+      "threads",
+      "thread_redirects",
+      "queued_thread_messages",
+      "transfer_entries",
+      "transfer_events"
+    ]
   }
 }

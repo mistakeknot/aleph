@@ -135,8 +135,8 @@ function backupsIn(directory: string): string[] {
 }
 
 describe("A0016 thread roles migration", () => {
-  it("is followed only by the thread search revision step", () => {
-    expect(alephStepIdsFrom("A0016")).toEqual(["A0016", "A0017"]);
+  it("is followed by the search revision and prompt cache steps", () => {
+    expect(alephStepIdsFrom("A0016")).toEqual(["A0016", "A0017", "A0018"]);
   });
 
   it("applies on top of A0015, backs up once and is a no-op on re-run", () => {

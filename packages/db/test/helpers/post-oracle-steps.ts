@@ -57,4 +57,10 @@ export function applyPostOracleSteps(sqlite: Database.Database): void {
   for (const statement of revisionSql.split("--> statement-breakpoint")) {
     if (statement.trim() !== "") sqlite.exec(statement);
   }
+  sqlite.exec(
+    readFileSync(
+      join(sourceFolders.alephFolder, "A0018_thread_prompt_cache_ttl.sql"),
+      "utf8",
+    ),
+  );
 }

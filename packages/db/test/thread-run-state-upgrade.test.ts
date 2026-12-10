@@ -1,4 +1,3 @@
-import { createThread, noopNotifier } from "../src/index.js";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import {
   cpSync,
@@ -64,7 +63,7 @@ describe("upstream 0157 lifecycle migration", () => {
     const manifestPath = join(folders.alephFolder, "manifest.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     manifest.steps = manifest.steps.filter(
-      (step: { id: string }) => step.id !== "A0017",
+      (step: { id: string }) => step.id < "A0017",
     );
     writeFileSync(manifestPath, JSON.stringify(manifest));
     const db = createConnection(join(dir, "upgrade.db"));
@@ -85,17 +84,18 @@ describe("upstream 0157 lifecycle migration", () => {
       db.$client.exec(
         "ALTER TABLE thread_search_segments ADD revision integer DEFAULT 0 NOT NULL",
       );
-      createThread(db, noopNotifier, {
-        projectId: PERSONAL_PROJECT_ID,
-        providerId: "test-provider",
-        status: "idle",
-        title: "Preserved upgrade row",
-      });
+      db.$client
+        .prepare(
+          "INSERT INTO threads (id, project_id, provider_id, status, title, latest_attention_at, created_at, updated_at) VALUES ('preserved-upgrade', ?, 'test-provider', 'idle', 'Preserved upgrade row', 1, 1, 1)",
+        )
+        .run(PERSONAL_PROJECT_ID);
       db.$client.exec(
         "ALTER TABLE thread_search_segments DROP COLUMN revision",
       );
       const threads = db.$client
-        .prepare("SELECT * FROM threads ORDER BY id")
+        .prepare<[], Record<string, unknown>>(
+          "SELECT * FROM threads ORDER BY id",
+        )
         .all();
       const ledger = db.$client
         .prepare("SELECT * FROM __bb_migration_ledger ORDER BY namespace, tag")
@@ -103,7 +103,7 @@ describe("upstream 0157 lifecycle migration", () => {
       migrate(db);
       expect(
         loadMigrationPlan(sourceFolders)
-          .steps.slice(-5)
+          .steps.slice(-6)
           .map((step) => step.id),
       ).toEqual([
         "0156_plugin_failure_labels",
@@ -111,15 +111,20 @@ describe("upstream 0157 lifecycle migration", () => {
         "A0016",
         "0157_thread_run_state",
         "A0017",
+        "A0018",
       ]);
       expectRunStateTables(db);
       expect(
-        db.$client.prepare("SELECT * FROM threads ORDER BY id").all(),
-      ).toEqual(threads);
+        db.$client
+          .prepare<[], Record<string, unknown>>(
+            "SELECT * FROM threads ORDER BY id",
+          )
+          .all(),
+      ).toEqual(threads.map((row) => ({ ...row, prompt_cache_ttl: null })));
       expect(
         db.$client
           .prepare(
-            "SELECT * FROM __bb_migration_ledger WHERE tag NOT IN ('0157_thread_run_state', 'A0017') ORDER BY namespace, tag",
+            "SELECT * FROM __bb_migration_ledger WHERE tag NOT IN ('0157_thread_run_state', 'A0017', 'A0018') ORDER BY namespace, tag",
           )
           .all(),
       ).toEqual(ledger);
