@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "allowedHosts": [
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "registry.npmjs.org"
+  ],
+  "frp": {
+    "version": "0.71.0"
+  },
+  "electron": {
+    "version": "44.10.2",
+    "npmIntegrity": "sha512-Bz+GV+9Xj++3RW95NYfzp5Wgivf61BgWTPBxYTOUETytVB1uLUAOdSM39Dn/V3PGYeGTE6LYeCTR5SCiu3BR2A=="
+  },
+  "artifacts": [
+    {
+      "id": "frp-linux-amd64",
+      "url": "https://github.com/fatedier/frp/releases/download/v0.71.0/frp_0.71.0_linux_amd64.tar.gz",
+      "sha256": "84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716",
+      "cachePath": "bb-frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz"
+    },
+    {
+      "id": "frp-windows-amd64",
+      "url": "https://github.com/fatedier/frp/releases/download/v0.71.0/frp_0.71.0_windows_amd64.zip",
+      "sha256": "9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f",
+      "cachePath": "bb-frp/0.71.0/frp_0.71.0_windows_amd64.zip"
+    },
+    {
+      "id": "electron-linux-x64",
+      "url": "https://github.com/electron/electron/releases/download/v44.10.2/electron-v44.10.2-linux-x64.zip",
+      "sha256": "d2f9319dc81d6786c684a80f63d728421761f55a27a3ae3bd373250f0f40fdca",
+      "cachePath": "electron/086b9e447575e5e19ea1c7a14c9d7177f7f757e4e832da24c0475e2385ae2dc4/electron-v44.10.2-linux-x64.zip"
+    }
+  ]
+}

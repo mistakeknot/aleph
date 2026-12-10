@@ -1,0 +1,77 @@
+# Qualification runs
+
+A qualification run executes the full test suite on a Linux guest with no
+network. Two tests need release archives that they normally download: the frp
+tunnel tests (frpc and frps 0.71.0) and the desktop app's Electron install
+(Electron 44.10.2). These scripts fetch those archives once, in a separate
+provisioning phase, and check each one against a pinned sha256, so the test
+phase can stay fully offline.
+
+## Files
+
+- `artifacts.json` is the manifest: each archive's URL, its sha256 and its
+  path inside the cache, plus the three hosts provisioning may contact.
+- `provision.mjs` fetches and verifies the archives. With `--verify` it only
+  checks an existing cache and uses no network.
+- `provision.sh` runs the provisioning phase.
+- `run.sh` runs the test phase.
+- `packages/scripts/test/qualification-artifacts.test.mjs` fails when the
+  manifest drifts from the frp pins in `packages/frp-client/src/binary.ts`,
+  `FRP_VERSION`, the desktop app's Electron version, the lockfile entry or
+  Electron's bundled `checksums.json`. It also covers provisioning's
+  fail-closed behavior.
+
+## Provisioning phase
+
+```sh
+scripts/qualification/provision.sh /abs/cache
+```
+
+- Runs `provision.mjs` in its own systemd user unit. It refuses to run as
+  root.
+- The unit's environment is empty apart from `PATH` and `HOME`.
+  `provision.mjs` also refuses to fetch if a variable whose name looks like a
+  credential is set.
+- The filesystem is read-only except the cache directory (`ProtectSystem=strict`,
+  `ProtectHome=read-only`, `ReadWritePaths=` the cache, `PrivateTmp`).
+- It requests only the fixed URLs in the manifest, over https.
+- It follows redirects by hand, and only to the manifest's allowed hosts:
+  github.com, release-assets.githubusercontent.com and registry.npmjs.org.
+- Any other host, any non-200 answer, more than five redirects or any sha256
+  mismatch fails the run.
+- Files are written atomically. An archive that misses its pin is never
+  written.
+
+If GitHub moves its release asset host, provisioning fails closed. The fix is a
+reviewed change to `artifacts.json`.
+
+## Test phase
+
+```sh
+cd /abs/checkout   # dependencies already installed
+scripts/qualification/run.sh /abs/cache /abs/run-dir [-- command...]
+```
+
+The default command is `pnpm exec turbo run test --concurrency=1`. The script
+does the following:
+
+1. Verifies the cache offline and stops on any missing archive or mismatch.
+2. Creates a private `HOME` under the run directory, copies the cache into
+   `HOME/.cache` and sets `XDG_CACHE_HOME` to it.
+   - The frp test fixture reads `~/.cache/bb-frp/<version>/`.
+   - `@electron/get` reads `$XDG_CACHE_HOME/electron/<hash>/`, where the
+     hash is the sha256 of the release directory URL. It checks the archive
+     against Electron's bundled checksums before use.
+3. Creates a short private `TMPDIR` (`/tmp/aq.XXXXXX`, mode 0700) and removes
+   it when the run ends. A Unix socket path must fit in 108 bytes, and a long
+   `TMPDIR` breaks the tests that bind sockets under it.
+4. Runs the command in a systemd user unit with:
+   - `PrivateNetwork=yes`: loopback only, no DNS;
+   - `CPUAffinity=0-7`;
+   - `Nice=19`;
+   - idle IO scheduling;
+   - an environment limited to `PATH`, `HOME`, `XDG_CACHE_HOME`, `TMPDIR`,
+     `CI`, `LANG`, and `DISPLAY` when it is set.
+
+The script adds no timeout and changes none. Test timeouts stay as the suite
+defines them.
