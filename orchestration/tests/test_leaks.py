@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +118,17 @@ class LeakTests(unittest.TestCase):
                 scan.scan_bytes(('ruling ' + value).encode(), rules, 'synthetic')
         for value in ['azx123', 'zx123b', 'zx']:
             scan.scan_bytes(value.encode(), rules, 'boundary')
+
+    def test_instance_rules_only_deny_supplied_service_ports(self):
+        source = (ROOT / 'templates/operator.example.toml').read_text()
+        source = source.replace('[services.project_server]', '[services.preview]')
+        listen = tomllib.loads(source)['services']['preview']['listen']
+        instance = self.root / 'instance.toml'
+        instance.write_text(source.replace(listen, '127.0.0.1:45672'))
+        rules = scan.patterns(self.patterns, instance)
+        scan.scan_bytes(listen.encode(), rules, 'public default')
+        with self.assertRaises(scan.Leak):
+            scan.scan_bytes(b'45672', rules, 'operator override')
 
 
 if __name__ == '__main__':

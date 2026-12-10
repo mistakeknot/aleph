@@ -11,7 +11,7 @@ root_shell_assumed = false
 [bb]
 cli = "bb"
 data_dir = "~/.bb"
-server_url = "http://127.0.0.1:45001"
+server_url = "http://127.0.0.1:47320"
 
 [home]
 project_name = "Loom"
@@ -117,7 +117,7 @@ local_overlay_dir = "~/.config/aleph-orchestration/instructions.d"
 accept_instruction_only = []
 
 [services.project_server]
-listen = "127.0.0.1:45002"
+listen = "127.0.0.1:47321"
 project_roots = ["~/projects"]
 
 [state]

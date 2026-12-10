@@ -49,7 +49,7 @@ class CliTests(unittest.TestCase):
             path.write_text((ROOT / 'templates/operator.example.toml').read_text().replace('unix_user = "alex"', 'unix_user = "' + user + '"').replace('name = "devbox"', 'name = "' + orch_platform.host_name() + '"'))
             env = dict(os.environ, HOME=directory, ALEPH_ORCH_CONFIG=str(path), PYTHONDONTWRITEBYTECODE='1')
             def run(*args, ok=True):
-                result = subprocess.run([sys.executable, str(ROOT / 'bin/orch'), *args], env=env, text=True, capture_output=True, timeout=10)
+                result = subprocess.run([sys.executable, '-B', str(ROOT / 'bin/orch'), *args], env=env, text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if ok else 1, result.stderr + result.stdout)
                 return json.loads(result.stdout) if result.stdout else None
             first = run('render')['generation']

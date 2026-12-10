@@ -34,8 +34,8 @@ def read_instance(raw):
     paths.update(properties={}, additionalProperties={'type': ['string', 'array'], 'items': {'type': 'string'}})
     required = ['operator', 'bb', 'home', 'roles', 'approvals', 'rulings', 'executors',
                 'tracker', 'github', 'state', 'paths', 'services']
-    orch_config.validate(value, {'type': 'object', 'properties': schema, 'required': required})
-    if not value['services']:
+    orch_config.validate(orch_config.with_defaults(value), {'type': 'object', 'properties': schema, 'required': required})
+    if 'services' in value and not value['services']:
         raise ValueError('empty services')
     return value
 
@@ -57,27 +57,32 @@ def patterns(path, instance=None):
     if instance:
         extra = Path(instance).read_bytes()
         value = read_instance(extra)
-        rules.bead_prefix = value['tracker']['prefix']
-        rules.append(('instance-ruling-id', 'text', re.compile(r'\b' + re.escape(value['rulings']['id_prefix']) + r'\d+\b', re.IGNORECASE)))
+        rules.bead_prefix = value.get('tracker', {}).get('prefix')
+        ruling_prefix = value.get('rulings', {}).get('id_prefix')
+        if ruling_prefix:
+            rules.append(('instance-ruling-id', 'text', re.compile(r'\b' + re.escape(ruling_prefix) + r'\d+\b', re.IGNORECASE)))
         literals = [value['operator']['id'], value['operator']['unix_user'], value['operator']['display_name']]
         literals += [x['name'] for x in value.get('hosts', [])]
         literals += [x['unix_user'] for x in value.get('hosts', []) if x.get('unix_user')]
         for host in value.get('hosts', []):
             for override in host.get('paths', {}).values():
                 literals.extend(override if isinstance(override, list) else [override])
-        literals += value['github']['audit_owners']
-        literals += value['executors']['priority']['coordinators']
-        literals += [prefix.rstrip().removesuffix('|').rstrip() for prefix in value['executors']['priority']['coordinators']]
-        literals += [prefix.rstrip().removesuffix('|').rstrip() for prefix in value['executors']['priority']['top_rung_overrides']]
-        literals += [x['title_prefix'] for x in value['executors'].get('reservations', [])]
+        literals += value.get('github', {}).get('audit_owners', [])
+        executors = value.get('executors', {})
+        priority = executors.get('priority', {})
+        coordinators = priority.get('coordinators', [])
+        literals += coordinators
+        literals += [prefix.rstrip().removesuffix('|').rstrip() for prefix in coordinators]
+        literals += [prefix.rstrip().removesuffix('|').rstrip() for prefix in priority.get('top_rung_overrides', {})]
+        literals += [x['title_prefix'] for x in executors.get('reservations', [])]
         literals += [value['roles'][x]['title_prefix'] for x in ['vizier', 'registrar']]
         literals += [value['home']['project_name'], value['home']['task_prefix']]
         literals += [entry['domain'] for entry in value.get('stewards', [])]
         ports = [urlparse(value['bb']['server_url']).port]
-        ports.extend(service['listen'].rsplit(':', 1)[-1] for service in value['services'].values())
+        ports.extend(service['listen'].rsplit(':', 1)[-1] for service in value.get('services', {}).values() if 'listen' in service)
         literals += [str(port) for port in ports if port is not None and str(port).isdecimal()]
         for section in ['bb', 'approvals', 'rulings', 'state', 'paths']:
-            for val in value[section].values():
+            for val in value.get(section, {}).values():
                 if isinstance(val, str) and val.startswith('/'):
                     literals.append(val)
         for index, literal in enumerate(literals):
@@ -187,6 +192,10 @@ def main():
     args = parser.parse_args()
     try:
         rules = patterns(args.patterns, args.instance)
+    except (ValueError, OSError, OverflowError, RecursionError, re.error):
+        print('pack-leak-scan: unusable patterns or instance', file=sys.stderr)
+        return 2
+    try:
         if args.range:
             base, head = resolve_range(args.root, args.range)
             if args.require_receipt:

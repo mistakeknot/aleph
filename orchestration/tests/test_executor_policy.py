@@ -918,6 +918,8 @@ class WeeklyRulesTests(ToolCase):
         rules = self.rules_policy(timezone='Antarctica/Troll', keep_until_weekday=6, keep_until_hour=2).weekly_rules
         def utc(day, hour, minute=0):
             return int(datetime.datetime(*day, hour, minute, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        first_fold = utc(S.FOLD_DAY, 0)
+        self.assertEqual(EH.next_keep_deadline(first_fold - 1, rules), first_fold)
         for day, now, expected in [(S.FOLD_DAY, (0, 30), 2), (S.FOLD_DAY, (1, 30), 2),
                                    (S.GAP_DAY, (1, 30), 2)]:
             with self.subTest(day=day, now=now):
@@ -1031,9 +1033,6 @@ class WipTests(ToolCase):
 
     def test_the_cap_refuses_at_the_configured_count(self):
         self.wip()
-        state = Path(EH.state_root())
-        state.mkdir()
-        (state / EH.WIP_LAPSED).touch()
         self.beads(['c1'] * S.WIP_CAP)
         d = self.gate()
         self.assertFalse(d['spawn'])
@@ -1041,6 +1040,22 @@ class WipTests(ToolCase):
         self.assertIn('(cap %d)' % S.WIP_CAP, d['reason'])
         self.assertNotIn(', trial', d['reason'])
         self.assertNotIn('trial_start_known', d['wip'])
+
+    def test_a_new_trial_ignores_unscoped_trial_markers(self):
+        self.wip(extra='trial_days = %d' % S.WIP_TRIAL_DAYS)
+        self.beads(['c1'] * S.WIP_CAP)
+        state = Path(EH.state_root())
+        state.mkdir()
+        now = now_ms()
+        expired = str(now - (S.WIP_TRIAL_DAYS + 1) * DAY_MS)
+        (state / 'wip-lapsed').write_text(expired)
+        (state / EH.WIP_LAPSED).write_text(expired)
+        (state / EH.WIP_STAMP).write_text(expired)
+        decision = EH.wip_gate({'spawn': True, 'reason': 'ok'}, 'c1', now, self.policy)
+        self.assertEqual(decision.get('binding'), 'wip-cap')
+        self.assertTrue(decision['wip']['trial_start_known'])
+        scoped = Path(EH.wip_trial_roots(self.policy)[0])
+        self.assertEqual(int((scoped / EH.WIP_STAMP).read_text()), now)
 
     def test_below_the_cap_spawns_and_reports_the_count(self):
         self.wip()
@@ -1179,6 +1194,24 @@ class DenyScanTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, ''))
         self.assertIn('clean', r.stderr)
 
+    def test_both_scanners_validate_the_instance_after_defaults(self):
+        template = ROOT / 'templates/operator.example.toml'
+        instance = self.root / 'instance.toml'
+        scanners = [
+            [self.TOOL, '--root', self.repo],
+            [ROOT / 'bin/pack-leak-scan', '--text', self.repo / 'notes.txt', '--receipt', self.root / 'receipt.json'],
+        ]
+        for source, expected in [(None, 0), ('', 2), ('[', 2),
+                                 (template.read_text().replace('reserve = 0.125', 'reserve = { bad = 1 }'), 2)]:
+            if source is not None:
+                instance.write_text(source)
+            for command in scanners:
+                with self.subTest(tool=command[0].name, expected=expected, source_length=len(source or '')):
+                    result = subprocess.run([sys.executable, '-B', *command, '--patterns', self.patterns,
+                                             '--instance', template if source is None else instance],
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_a_hit_names_the_rule_and_location_but_not_the_text(self):
         (self.repo / 'notes.txt').write_text('plain text\nzebra-42 here\n')
         r = self.scan()
@@ -1206,6 +1239,16 @@ class DenyScanTests(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines(), ['synthetic-word %s:message:1' % head,
                                                  'synthetic-word %s:file-1:1' % head])
         self.assertEqual(self.scan('--range', '%s..%s' % (head, head)).returncode, 0)
+
+    def test_range_skips_gitlinks_and_still_scans_blobs(self):
+        base = self.git('rev-parse', 'HEAD')
+        self.git('update-index', '--add', '--cacheinfo', '160000,' + base + ',dependency')
+        self.git('commit', '-qm', 'Add dependency')
+        self.assertEqual(self.scan('--range', base + '..HEAD').returncode, 0)
+        self.commit('notes.txt', 'zebra-9', 'Update notes')
+        result = self.scan('--range', base + '..HEAD')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('synthetic-word ', result.stdout)
 
     def test_a_bad_pattern_row_exits_two(self):
         bad = self.root / 'bad.tsv'

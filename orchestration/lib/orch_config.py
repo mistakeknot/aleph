@@ -89,8 +89,15 @@ def validate(value, spec, location='config'):
 def merge(defaults, value):
     result = copy.deepcopy(defaults)
     for key, item in value.items():
-        result[key] = merge(result.get(key, {}), item) if isinstance(item, dict) else item
+        if isinstance(result.get(key), dict) and isinstance(item, dict):
+            result[key] = merge(result[key], item)
+        else:
+            result[key] = copy.deepcopy(item)
     return result
+
+
+def with_defaults(value, defaults=None):
+    return merge(json.loads((ROOT / 'defaults.json').read_bytes()) if defaults is None else defaults, value)
 
 
 def schema(name):
@@ -175,7 +182,7 @@ def expand_paths(value, user):
 
 
 def normalize(source, commands=None, defaults=None):
-    value = merge(json.loads((ROOT / 'defaults.json').read_text()) if defaults is None else defaults, read_toml(source))
+    value = with_defaults(read_toml(source), defaults)
     validate(value, schema('operator-v1.schema.json'))
     running_host = platform.host_name()
     matches = [host for host in value['hosts'] if platform.host_key(host['name']) == running_host]

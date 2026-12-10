@@ -33,6 +33,15 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(result['bb']['data_dir'].startswith(self.user.pw_dir))
             self.assertEqual(result['source_sha256'], c.sha((ROOT / name).read_bytes()))
 
+    def test_public_loopback_endpoints(self):
+        for name in ['templates/operator.example.toml', 'tests/fixtures/alex-full.toml']:
+            with self.subTest(name=name):
+                value = self.parse((ROOT / name).read_bytes())
+                self.assertEqual(value['bb']['server_url'], 'http://127.0.0.1:47320')
+                self.assertEqual(value['services']['project_server']['listen'], '127.0.0.1:47321')
+        defaults = json.loads((ROOT / 'defaults.json').read_bytes())
+        self.assertEqual(defaults['services']['project_server']['listen'], '127.0.0.1:47321')
+
     def test_unknown_and_cross_fields(self):
         for old, new in [(b'presence_window_seconds = 1200', b'presence_window_seconds = 1'),
                          (b'reserve = 0.125', b'reserve = 0.20'),

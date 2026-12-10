@@ -146,11 +146,15 @@ class RoundOneTests(unittest.TestCase):
 
     def test_missing_tomllib_reports_required_python_version(self):
         bootstrap = 'import builtins, runpy\noriginal = builtins.__import__\ndef missing(name, *args, **kwargs):\n    if name == "tomllib":\n        raise ModuleNotFoundError("tomllib", name="tomllib")\n    return original(name, *args, **kwargs)\nbuiltins.__import__ = missing\nrunpy.run_path(' + repr(str(ROOT / 'bin/orch')) + ', run_name="__main__")\n'
-        result = subprocess.run([sys.executable, '-c', bootstrap], capture_output=True, text=True, timeout=5)
+        cache = self.root / 'bytecode'
+        env = dict(os.environ, PYTHONPYCACHEPREFIX=str(cache))
+        env.pop('PYTHONDONTWRITEBYTECODE', None)
+        result = subprocess.run([sys.executable, '-B', '-c', bootstrap], env=env, capture_output=True, text=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Python 3.11', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertEqual(result.stdout, '')
+        self.assertFalse(any(cache.rglob('orch_*.pyc')))
 
     def test_directory_fullsync_fallback_only_for_directories(self):
         for mode in [stat.S_IFDIR, stat.S_IFREG]:

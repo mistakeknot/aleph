@@ -102,6 +102,8 @@ def scan_range(root, outgoing, rules):
         changes = {}
         for fields, path in zip(records, records, strict=True):
             _, mode, _, oid, _ = fields.split()
+            if mode == b'160000':
+                continue
             changes[os.fsdecode(path)] = (mode, oid)
         for index, name in enumerate(sorted(changes), 1):
             mode, oid = changes[name]
