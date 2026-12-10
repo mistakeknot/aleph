@@ -1,127 +1,74 @@
-# Qualification runs
+# Offline qualification
 
-A qualification run executes the full test suite on a Linux guest with no
-network. Two tests need release archives that they normally download: the frp
-tunnel tests (frpc and frps 0.71.0) and the desktop app's Electron install
-(Electron 44.10.2). These scripts fetch those archives once, in a separate
-provisioning phase, and check each one against a pinned sha256, so the test
-phase can stay fully offline.
+The launcher boots a private copy of a prepared Linux x86-64 raw disk twice.
+The first boot downloads the pinned archives. Only a successful first boot can
+start the second, which has no network device. The disk contains the guest OS,
+toolchain, runner, checkout and installed dependencies. QEMU exposes the disk,
+a write-only-from-the-guest's-perspective serial log (stdin is closed), the
+phase selector and an exit-status device. It exposes no host directory,
+management channel, shared filesystem or forwarded socket.
 
-## Files
+## Host interface
 
-- `artifacts.json` is the manifest: each archive's URL, its sha256 and its
-  path inside the cache, plus the three hosts provisioning may contact.
-- `provision.mjs` fetches and verifies the archives. With `--verify` it only
-  checks an existing cache and uses no network.
-- `lib.sh` holds the path and environment checks both scripts share.
-- `provision.sh` runs the provisioning phase.
-- `run.sh` runs the test phase.
-- `packages/scripts/test/qualification-artifacts.test.mjs` fails when the
-  manifest drifts from the frp pins in `packages/frp-client/src/binary.ts`,
-  `FRP_VERSION`, the desktop app's Electron version, the lockfile entry or
-  Electron's bundled `checksums.json`. It also covers provisioning's
-  fail-closed behavior.
+    scripts/qualification/run.sh /path/to/image.raw IMAGE_SHA256 PROVISION_TAP
 
-## Provisioning phase
+The host operator supplies the independently recorded digest of the approved
+image and an already configured, dedicated provisioning TAP. The TAP must be
+attached only to the restricted provisioning network. Its egress policy and
+the provenance of the image are operator inputs. A bridge to the general host
+network is unsuitable. Record the image digest, runner revision, checkout
+revision, launcher exit status and serial output with each result.
 
-```sh
-scripts/qualification/provision.sh /abs/cache
-```
+The launcher needs Python 3, GNU cp, QEMU/KVM, space for a private raw disk in
+/var/tmp and an unprivileged machine account with access to its assigned TAP
+and KVM. Assign CPUs 0–7, nice 19 and idle I/O to the launcher's containing
+service and use control-group kill mode. Each boot has eight virtual CPUs and
+16 GiB RAM. Reserve capacity and the TAP before launch. The launcher verifies
+the digest of the private copy before booting. On HUP, INT or TERM it reaps
+the foreground child before discarding its disk. If the launcher is forcibly
+killed, the containing service owns termination and stale-disk cleanup.
 
-- Runs `provision.mjs` in its own systemd user unit. It refuses to run as
-  root.
-- The cache directory must be a plain absolute path: letters, digits, `.`,
-  `_`, `-` and `/`, with no `.` or `..` component, at least two levels below
-  `/`, with no symlink anywhere in it, and owned by the user running the
-  script. Repeated or trailing slashes are folded away first.
-- The unit unsets every variable the user manager would pass in
-  (`UnsetEnvironment=`), and then starts `provision.mjs` with an environment
-  that is empty apart from `PATH` and `HOME`.
-  `provision.mjs` also refuses to fetch if a variable whose name looks like a
-  credential is set.
-- The script reads the user manager's variable names again after the unit
-  ends, and fails if any name appeared in between, because a variable added
-  while the unit started was not unset. This narrows the race but cannot
-  close it: a variable added and removed again inside that window is not
-  seen.
-- The filesystem is read-only except the cache directory (`ProtectSystem=strict`,
-  `ProtectHome=read-only`, `ReadWritePaths=` the cache, and read-only empty
-  `/tmp` and `/var/tmp`).
-- It requests only the fixed URLs in the manifest, over https.
-- It follows redirects by hand, and only to the manifest's allowed hosts:
-  github.com, release-assets.githubusercontent.com and registry.npmjs.org.
-- Any other host, any non-200 answer, more than five redirects or any sha256
-  mismatch fails the run.
-- Files are written atomically. An archive that misses its pin is never
-  written.
+## Prepared image
 
-If GitHub moves its release asset host, provisioning fails closed. The fix is a
-reviewed change to `artifacts.json`.
+Install guest.py, provision.mjs and artifacts.json under /opt/qualification,
+owned by root, and enable qualification.service in the guest image. The image
+must have the qemu_fw_cfg driver, /dev/port, serial console, /proc, systemd,
+and a working CA store. Provisioning uses the guest's network configuration.
+The offline boot must reach multi-user.target with only loopback. Keep the
+image credential-free, with no host mounts, guest agents, remote filesystems,
+checkout startup hooks or other network clients. The trusted image builder
+pins the checkout, installs its exact dependencies guest-locally and records
+the resulting disk digest. Keep transient sockets and host configuration out
+of these inputs.
 
-## Test phase
+Create an unprivileged qualification user with a private group and no
+administrative privileges. Put the writable checkout at /work/checkout. Leave
+/var/lib/qualification and /tmp/aq absent. Supply /usr/bin/node, the pnpm
+version from packageManager, Xvfb, xauth and the checkout's build and test
+prerequisites. The service creates the private home and cache on the first
+boot. It invokes the root-owned downloader directly as the qualification user
+with explicit PATH and HOME. That process reads only manifest URLs, checks
+each HTTPS redirect against the three allowed hosts, and verifies SHA-256
+before publishing. The Linux cache walker opens directories without following
+symlinks and publishes through a held parent directory descriptor.
 
-```sh
-cd /abs/checkout   # dependencies already installed
-scripts/qualification/run.sh /abs/cache /abs/run-dir [-- command...]
-```
+On the second boot the service checks that only loopback exists, creates a
+short private TMPDIR, and verifies the archives offline. It runs the existing
+suite with Xvfb's authentication cookie at the private home's .Xauthority:
 
-The default command is
-`xvfb-run -a pnpm exec turbo run test --concurrency=1 --force`:
+    xvfb-run -a -f "$HOME/.Xauthority" pnpm exec turbo run test --concurrency=1 --force
 
-- `xvfb-run` gives the Electron launch test a display, so it runs instead of
-  skipping. The script stops if `xvfb-run` is missing.
-- `--force` turns off turbo's cache reads, so every test task runs inside the
-  confined unit instead of replaying an earlier result.
+The guest service synchronizes disk writes before reporting success via
+isa-debug-exit. Status 33 from QEMU signifies success. A normal poweroff, a
+failed bootstrap, a signal or a failed command cannot advance the run as a
+successful phase. Suite timeouts remain those of the checkout.
 
-The script does the following:
+## Fixture checks
 
-1. Verifies the cache offline and stops on any missing archive or mismatch.
-2. Creates a fresh private `HOME` for this run (`RUN_DIR/home.XXXXXX`, mode
-   0700), copies only the manifest's archives into `HOME/.cache`, verifies the
-   copies, and sets `XDG_CACHE_HOME` to it. Concurrent runs never share a
-   `HOME`, and the script removes it when the run ends.
-   - The frp test fixture reads `~/.cache/bb-frp/<version>/`.
-   - `@electron/get` reads `$XDG_CACHE_HOME/electron/<hash>/`, where the
-     hash is the sha256 of the release directory URL. It checks the archive
-     against Electron's bundled checksums before use.
-3. Creates a short private directory (`/tmp/aq.XXXXXX`, mode 0700), mounts it
-   at `/tmp/aq` inside the unit as `TMPDIR`, and removes it when the run
-   ends. A Unix socket path must fit in 108 bytes, and a long
-   `TMPDIR` breaks the tests that bind sockets under it.
-4. Runs the command in a systemd user unit with:
-   - `PrivateNetwork=yes`: loopback only, no DNS;
-   - `CPUAffinity=0-7`;
-   - `Nice=19`;
-   - idle IO scheduling;
-   - its own empty `/tmp` (`PrivateTmp=yes`) with only the run's `TMPDIR`
-     mounted in, so `xvfb-run` puts its X socket there and the host's X and
-     other sockets under `/tmp` are out of reach;
-   - an empty read-only `/run`, which hides the host's resolver socket, the
-     system and session buses and everything under `/run/user`;
-   - empty read-only `/var`, `/srv`, `/mnt`, `/media` and `/opt`, and its own
-     empty `/dev/shm`, so sockets and shared memory the host keeps there are
-     out of reach;
-   - an empty `/home` (`ProtectHome=tmpfs`) with only the checkout and the
-     run's `HOME` mounted back;
-   - every variable from the user manager unset, and an environment limited
-     to `PATH`, `HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `CI`, `LANG` and the two
-     pnpm settings below (plus `DISPLAY` and `XAUTHORITY` from `xvfb-run`);
-   - `npm_config_manage_package_manager_versions=false` and
-     `npm_config_package_manager_strict_version=true`: pnpm does not try to
-     download the version named in `packageManager`, and stops unless it is
-     exactly that version. The guest must already have that pnpm on `PATH`,
-     outside `/home`, `/tmp`, `/run`, `/var`, `/srv`, `/mnt`, `/media` and
-     `/opt`, which the unit hides.
+    pnpm exec turbo run test --filter=@bb/scripts -- qualification-artifacts.test.mjs
 
-The checkout and the run directory must pass the same path checks as the
-cache directory, and neither may be under `/tmp`, `/var/tmp` or `/run`, which
-the unit replaces. As in provisioning, the script fails if the user manager
-gained a variable while the unit started.
-
-Both scripts stop their unit if they exit early or receive `SIGHUP`, `SIGINT`
-or `SIGTERM`, and `run.sh` then removes the run's `HOME` and `TMPDIR`. A
-`SIGKILL` cannot be trapped: after one, the unit runs on until its command
-ends, and its directories stay behind.
-
-The script adds no timeout and changes none. Test timeouts stay as the suite
-defines them.
+The Linux fixtures exercise cache path replacement, argument and environment
+construction, and cancellation without starting a VM or contacting any host.
+The manifest checks compare the archive pins with frp-client, the lockfile and
+Electron's bundled checksums. A full qualification also requires the approved
+image and host network attachment.

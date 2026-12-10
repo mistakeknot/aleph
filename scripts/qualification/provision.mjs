@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -63,7 +64,9 @@ export function resolveCachePath(cacheDir, relative) {
     typeof relative !== "string" ||
     relative === "" ||
     path.isAbsolute(relative) ||
-    relative.split(/[\\/]/u).some((part) => part === ".." || part === "")
+    relative
+      .split(/[\\/]/u)
+      .some((part) => part === ".." || part === "." || part === "")
   ) {
     throw new ProvisionError(`bad cachePath ${JSON.stringify(relative)}`);
   }
@@ -104,20 +107,87 @@ export async function fetchPinned(url, allowedHosts, fetchImpl = fetch) {
   throw new ProvisionError(`more than ${MAX_REDIRECTS} redirects for ${url}`);
 }
 
-async function cachedSha256(file) {
+const directoryFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
+async function openParent(cacheDir, relative, create) {
+  resolveCachePath(cacheDir, relative);
+  if (
+    !path.isAbsolute(cacheDir) ||
+    path.resolve(cacheDir) !== cacheDir ||
+    cacheDir === "/"
+  ) {
+    throw new ProvisionError("expected a canonical absolute cache directory");
+  }
+  let parent = await fs.open("/", directoryFlags);
   try {
-    return sha256Hex(await fs.readFile(file));
+    for (const component of cacheDir.slice(1).split("/")) {
+      const child = await fs.open(
+        `/proc/self/fd/${parent.fd}/${component}`,
+        directoryFlags,
+      );
+      await parent.close();
+      parent = child;
+    }
+    for (const component of relative.split("/").slice(0, -1)) {
+      const entry = `/proc/self/fd/${parent.fd}/${component}`;
+      if (create) {
+        try {
+          await fs.mkdir(entry, { mode: 0o700 });
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+        }
+      }
+      const child = await fs.open(entry, directoryFlags);
+      await parent.close();
+      parent = child;
+    }
+    return parent;
   } catch (error) {
-    if (error.code === "ENOENT") return null;
+    await parent.close();
     throw error;
   }
 }
 
-export async function provisionArtifact(
+async function cachedSha256(file) {
+  let archive;
+  try {
+    archive = await fs.open(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    if (!(await archive.stat()).isFile())
+      throw new ProvisionError("expected a regular archive");
+    return sha256Hex(await archive.readFile());
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  } finally {
+    await archive?.close();
+  }
+}
+
+export async function provisionArtifact(artifact, options) {
+  const { cacheDir, verifyOnly = false } = options;
+  let parent;
+  try {
+    parent = await openParent(cacheDir, artifact.cachePath, !verifyOnly);
+    const file = `/proc/self/fd/${parent.fd}/${path.basename(artifact.cachePath)}`;
+    return await provisionFile(file, artifact, options);
+  } catch (error) {
+    if (verifyOnly && error.code === "ENOENT")
+      throw new ProvisionError(`${artifact.id} is missing from the cache`);
+    throw error;
+  } finally {
+    await parent?.close();
+  }
+}
+
+async function provisionFile(
+  file,
   artifact,
-  { cacheDir, allowedHosts, verifyOnly = false, fetchImpl = fetch },
+  { allowedHosts, verifyOnly = false, fetchImpl = fetch },
 ) {
-  const file = resolveCachePath(cacheDir, artifact.cachePath);
   const existing = await cachedSha256(file);
   if (existing === artifact.sha256) {
     return { id: artifact.id, sha256: existing, source: "cache", hosts: [] };
@@ -140,12 +210,13 @@ export async function provisionArtifact(
       `${artifact.id} does not match its pinned sha256 (got ${actual})`,
     );
   }
-  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const staging = `${file}.${randomUUID()}.partial`;
+  const handle = await fs.open(staging, "wx", 0o600);
   try {
-    await fs.writeFile(staging, bytes, { mode: 0o600 });
+    await handle.writeFile(bytes);
     await fs.rename(staging, file);
   } finally {
+    await handle.close();
     await fs.rm(staging, { force: true });
   }
   return { id: artifact.id, sha256: actual, source: "network", hosts };

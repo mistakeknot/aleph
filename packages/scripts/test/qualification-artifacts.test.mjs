@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdir, rename, symlink } from "node:fs/promises";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -10,6 +12,7 @@ import {
   credentialVariables,
   fetchPinned,
   provision,
+  provisionArtifact,
   readManifest,
   resolveCachePath,
 } from "../../../scripts/qualification/provision.mjs";
@@ -159,26 +162,86 @@ describe("provisioning fails closed", () => {
     ).rejects.toThrow(/redirects/u);
   });
 
-  it("writes nothing when a download misses its pin", async () => {
-    dir = mkdtempSync(path.join(tmpdir(), "qual-"));
-    const fetchImpl = async () => response(200, { body: "not the archive" });
-    await expect(
-      provision({ cacheDir: dir, env: {}, fetchImpl }),
-    ).rejects.toThrow(/does not match its pinned sha256/u);
-    expect(existsSync(path.join(dir, byId["frp-linux-amd64"].cachePath))).toBe(
-      false,
-    );
-  });
+  it.skipIf(process.platform !== "linux")(
+    "writes nothing when a download misses its pin",
+    async () => {
+      dir = mkdtempSync(path.join(tmpdir(), "qual-"));
+      const fetchImpl = async () => response(200, { body: "not the archive" });
+      await expect(
+        provision({ cacheDir: dir, env: {}, fetchImpl }),
+      ).rejects.toThrow(/does not match its pinned sha256/u);
+      expect(
+        existsSync(path.join(dir, byId["frp-linux-amd64"].cachePath)),
+      ).toBe(false);
+    },
+  );
 
-  it("verifies without touching the network", async () => {
-    dir = mkdtempSync(path.join(tmpdir(), "qual-"));
-    const fetchImpl = async () => {
-      throw new Error("network used");
-    };
-    await expect(
-      provision({ cacheDir: dir, env: {}, verifyOnly: true, fetchImpl }),
-    ).rejects.toThrow(/missing from the cache/u);
-  });
+  it.skipIf(process.platform !== "linux")(
+    "verifies without touching the network",
+    async () => {
+      dir = mkdtempSync(path.join(tmpdir(), "qual-"));
+      const fetchImpl = async () => {
+        throw new Error("network used");
+      };
+      await expect(
+        provision({ cacheDir: dir, env: {}, verifyOnly: true, fetchImpl }),
+      ).rejects.toThrow(/missing from the cache/u);
+    },
+  );
+
+  it.skipIf(process.platform !== "linux").each(["parent", "archive"])(
+    "rejects a symlink at the %s",
+    async (part) => {
+      dir = mkdtempSync(path.join(tmpdir(), "qual-"));
+      await mkdir(path.join(dir, "other"));
+      if (part === "parent") await symlink("other", path.join(dir, "bb-frp"));
+      else {
+        await mkdir(path.join(dir, "bb-frp/0.71.0"), { recursive: true });
+        await symlink(
+          "missing",
+          path.join(dir, byId["frp-linux-amd64"].cachePath),
+        );
+      }
+      await expect(
+        provision({
+          cacheDir: dir,
+          env: {},
+          fetchImpl: () => {
+            throw new Error("unexpected fetch");
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: expect.stringMatching(/^(ENOTDIR|ELOOP)$/u),
+      });
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "publishes relative to the directory opened before fetching",
+    async () => {
+      dir = mkdtempSync(path.join(tmpdir(), "qual-"));
+      await mkdir(path.join(dir, "entry"));
+      await mkdir(path.join(dir, "other"));
+      const artifact = {
+        ...byId["frp-linux-amd64"],
+        cachePath: "entry/archive",
+        sha256: createHash("sha256").update("sample").digest("hex"),
+      };
+      await provisionArtifact(artifact, {
+        cacheDir: dir,
+        allowedHosts: hosts,
+        fetchImpl: async () => {
+          await rename(path.join(dir, "entry"), path.join(dir, "original"));
+          await symlink("other", path.join(dir, "entry"));
+          return response(200, { body: "sample" });
+        },
+      });
+      expect(existsSync(path.join(dir, "other/archive"))).toBe(false);
+      expect(readFileSync(path.join(dir, "original/archive"), "utf8")).toBe(
+        "sample",
+      );
+    },
+  );
 
   it("refuses to run with credentials in the environment", async () => {
     expect(credentialVariables({ PATH: "/bin", GITHUB_TOKEN: "x" })).toEqual([
@@ -195,3 +258,14 @@ describe("provisioning fails closed", () => {
     }
   });
 });
+
+it.skipIf(process.platform !== "linux")(
+  "checks machine launch and cancellation with local fixtures",
+  () => {
+    execFileSync(
+      "python3",
+      ["-B", path.join(ROOT, "scripts/qualification/test_machine.py")],
+      { stdio: "pipe" },
+    );
+  },
+);
