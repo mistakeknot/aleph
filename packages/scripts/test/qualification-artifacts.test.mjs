@@ -56,9 +56,17 @@ describe("qualification manifest stays in step with the repository", () => {
       desktop.devDependencies?.electron ?? desktop.dependencies?.electron;
     expect(manifest.electron.version).toBe(pinned);
     const lock = read("pnpm-lock.yaml");
+    const importer = lock.match(
+      /\n  apps\/desktop:\n((?: {4,}.*\n|\n)*?)(?=  \S)/u,
+    )?.[1];
+    const resolved = importer?.match(
+      /\n {6}electron:\n {8}specifier: (\S+)\n {8}version: (\S+)\n/u,
+    );
+    expect(resolved?.[1]).toBe(pinned);
+    expect(resolved?.[2]).toBe(manifest.electron.version);
     const entry = lock.match(
       new RegExp(
-        `\\n  electron@${pinned.replaceAll(".", "\\.")}:\\n    resolution: \\{integrity: (\\S+)\\}`,
+        `\\n  electron@${resolved[2].replaceAll(".", "\\.")}:\\n    resolution: \\{integrity: (\\S+)\\}`,
         "u",
       ),
     );
@@ -82,9 +90,21 @@ describe("qualification manifest stays in step with the repository", () => {
     expect(artifact.cachePath).toBe(`electron/${dir}/${fileName}`);
   });
 
-  it("names exactly three hosts and only fetches from them", async () => {
-    expect(manifest.allowedHosts).toHaveLength(3);
+  it("names exactly the three approved hosts", async () => {
+    expect([...manifest.allowedHosts].sort()).toEqual([
+      "github.com",
+      "registry.npmjs.org",
+      "release-assets.githubusercontent.com",
+    ]);
     await expect(readManifest()).resolves.toBeTruthy();
+  });
+
+  it("lists exactly one entry for each approved artifact", () => {
+    expect(manifest.artifacts.map((a) => a.id).sort()).toEqual([
+      "electron-linux-x64",
+      "frp-linux-amd64",
+      "frp-windows-amd64",
+    ]);
   });
 });
 

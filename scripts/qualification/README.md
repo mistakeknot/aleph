@@ -29,11 +29,16 @@ scripts/qualification/provision.sh /abs/cache
 
 - Runs `provision.mjs` in its own systemd user unit. It refuses to run as
   root.
-- The unit's environment is empty apart from `PATH` and `HOME`.
+- The cache directory must be a plain absolute path: letters, digits, `.`,
+  `_`, `-` and `/`, with no `.` or `..` component.
+- The unit unsets every variable the user manager would pass in
+  (`UnsetEnvironment=`), and then starts `provision.mjs` with an environment
+  that is empty apart from `PATH` and `HOME`.
   `provision.mjs` also refuses to fetch if a variable whose name looks like a
   credential is set.
 - The filesystem is read-only except the cache directory (`ProtectSystem=strict`,
-  `ProtectHome=read-only`, `ReadWritePaths=` the cache, `PrivateTmp`).
+  `ProtectHome=read-only`, `ReadWritePaths=` the cache, and read-only empty
+  `/tmp` and `/var/tmp`).
 - It requests only the fixed URLs in the manifest, over https.
 - It follows redirects by hand, and only to the manifest's allowed hosts:
   github.com, release-assets.githubusercontent.com and registry.npmjs.org.
@@ -52,12 +57,21 @@ cd /abs/checkout   # dependencies already installed
 scripts/qualification/run.sh /abs/cache /abs/run-dir [-- command...]
 ```
 
-The default command is `pnpm exec turbo run test --concurrency=1`. The script
-does the following:
+The default command is
+`xvfb-run -a pnpm exec turbo run test --concurrency=1 --force`:
+
+- `xvfb-run` gives the Electron launch test a display, so it runs instead of
+  skipping. The script stops if `xvfb-run` is missing.
+- `--force` turns off turbo's cache reads, so every test task runs inside the
+  confined unit instead of replaying an earlier result.
+
+The script does the following:
 
 1. Verifies the cache offline and stops on any missing archive or mismatch.
-2. Creates a private `HOME` under the run directory, copies the cache into
-   `HOME/.cache` and sets `XDG_CACHE_HOME` to it.
+2. Creates a fresh private `HOME` for this run (`RUN_DIR/home.XXXXXX`, mode
+   0700), copies only the manifest's archives into `HOME/.cache`, verifies the
+   copies, and sets `XDG_CACHE_HOME` to it. Concurrent runs never share a
+   `HOME`, and the script removes it when the run ends.
    - The frp test fixture reads `~/.cache/bb-frp/<version>/`.
    - `@electron/get` reads `$XDG_CACHE_HOME/electron/<hash>/`, where the
      hash is the sha256 of the release directory URL. It checks the archive
@@ -70,8 +84,9 @@ does the following:
    - `CPUAffinity=0-7`;
    - `Nice=19`;
    - idle IO scheduling;
-   - an environment limited to `PATH`, `HOME`, `XDG_CACHE_HOME`, `TMPDIR`,
-     `CI`, `LANG`, and `DISPLAY` when it is set.
+   - every variable from the user manager unset, and an environment limited
+     to `PATH`, `HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `CI` and `LANG` (plus
+     `DISPLAY` and `XAUTHORITY` from `xvfb-run`).
 
 The script adds no timeout and changes none. Test timeouts stay as the suite
 defines them.
