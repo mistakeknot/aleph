@@ -61,6 +61,12 @@ describe("upstream 0157 lifecycle migration", () => {
       (step: { tag: string }) => step.tag !== "0157_thread_run_state",
     );
     writeFileSync(frozenPath, JSON.stringify(frozen));
+    const manifestPath = join(folders.alephFolder, "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.steps = manifest.steps.filter(
+      (step: { id: string }) => step.id !== "A0017",
+    );
+    writeFileSync(manifestPath, JSON.stringify(manifest));
     const db = createConnection(join(dir, "upgrade.db"));
     try {
       migrateWithFolders(db, folders);
@@ -76,12 +82,18 @@ describe("upstream 0157 lifecycle migration", () => {
           )
           .all(),
       ).toEqual([]);
+      db.$client.exec(
+        "ALTER TABLE thread_search_segments ADD revision integer DEFAULT 0 NOT NULL",
+      );
       createThread(db, noopNotifier, {
         projectId: PERSONAL_PROJECT_ID,
         providerId: "test-provider",
         status: "idle",
         title: "Preserved upgrade row",
       });
+      db.$client.exec(
+        "ALTER TABLE thread_search_segments DROP COLUMN revision",
+      );
       const threads = db.$client
         .prepare("SELECT * FROM threads ORDER BY id")
         .all();
@@ -91,13 +103,14 @@ describe("upstream 0157 lifecycle migration", () => {
       migrate(db);
       expect(
         loadMigrationPlan(sourceFolders)
-          .steps.slice(-4)
+          .steps.slice(-5)
           .map((step) => step.id),
       ).toEqual([
         "0156_plugin_failure_labels",
         "A0015",
         "A0016",
         "0157_thread_run_state",
+        "A0017",
       ]);
       expectRunStateTables(db);
       expect(
@@ -106,7 +119,7 @@ describe("upstream 0157 lifecycle migration", () => {
       expect(
         db.$client
           .prepare(
-            "SELECT * FROM __bb_migration_ledger WHERE tag <> '0157_thread_run_state' ORDER BY namespace, tag",
+            "SELECT * FROM __bb_migration_ledger WHERE tag NOT IN ('0157_thread_run_state', 'A0017') ORDER BY namespace, tag",
           )
           .all(),
       ).toEqual(ledger);

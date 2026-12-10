@@ -1,0 +1,866 @@
+{
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "enum": [
+        "aleph-orchestration/operator-v1"
+      ]
+    },
+    "operator": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,31}$"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "unix_user": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_-]*$"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "presence_window_seconds": {
+          "type": "integer",
+          "minimum": 60
+        },
+        "root_shell_assumed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "display_name",
+        "unix_user",
+        "timezone",
+        "presence_window_seconds",
+        "root_shell_assumed"
+      ],
+      "additionalProperties": false
+    },
+    "bb": {
+      "type": "object",
+      "properties": {
+        "cli": {
+          "type": "string"
+        },
+        "data_dir": {
+          "type": "string"
+        },
+        "server_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cli",
+        "data_dir",
+        "server_url"
+      ],
+      "additionalProperties": false
+    },
+    "home": {
+      "type": "object",
+      "properties": {
+        "project_name": {
+          "type": "string"
+        },
+        "task_prefix": {
+          "type": "string",
+          "pattern": "^[A-Z]{2,8}$"
+        }
+      },
+      "required": [
+        "project_name",
+        "task_prefix"
+      ],
+      "additionalProperties": false
+    },
+    "roles": {
+      "type": "object",
+      "properties": {
+        "vizier": {
+          "type": "object",
+          "properties": {
+            "title_prefix": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "title_prefix"
+          ],
+          "additionalProperties": false
+        },
+        "registrar": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "title_prefix": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "enabled",
+            "title_prefix"
+          ],
+          "additionalProperties": false
+        },
+        "coordinator": {
+          "type": "object",
+          "properties": {
+            "title_regex": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "title_regex"
+          ],
+          "additionalProperties": false
+        },
+        "steward": {
+          "type": "object",
+          "properties": {
+            "title_format": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "title_format"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "vizier",
+        "registrar",
+        "coordinator",
+        "steward"
+      ],
+      "additionalProperties": false
+    },
+    "escalation": {
+      "type": "object",
+      "properties": {
+        "card_label": {
+          "type": "string"
+        },
+        "via": {
+          "type": "string",
+          "enum": [
+            "vizier",
+            "operator-direct"
+          ]
+        }
+      },
+      "required": [
+        "card_label",
+        "via"
+      ],
+      "additionalProperties": false
+    },
+    "approvals": {
+      "type": "object",
+      "properties": {
+        "document": {
+          "type": "string"
+        },
+        "keep_list": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "document",
+        "keep_list"
+      ],
+      "additionalProperties": false
+    },
+    "rulings": {
+      "type": "object",
+      "properties": {
+        "ledger": {
+          "type": "string"
+        },
+        "id_prefix": {
+          "type": "string",
+          "pattern": "^[a-zA-Z]{1,4}$"
+        },
+        "attribution_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "ledger",
+        "id_prefix",
+        "attribution_ids"
+      ],
+      "additionalProperties": false
+    },
+    "executors": {
+      "type": "object",
+      "properties": {
+        "per_coordinator_cap": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "host_ceiling": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unknown_data_max": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "use_account_pool": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "required",
+            "off"
+          ]
+        },
+        "provider": {
+          "type": "object",
+          "properties": {
+            "low_headroom_switch": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "reserve": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "pace_penalty": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "stale_seconds": {
+              "type": "integer",
+              "minimum": 60
+            }
+          },
+          "required": [
+            "low_headroom_switch",
+            "reserve",
+            "pace_penalty",
+            "stale_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "ladder": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "floor": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "allowed": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "floor_inclusive": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "floor",
+              "allowed",
+              "floor_inclusive"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "priority": {
+          "type": "object",
+          "properties": {
+            "coordinators": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "top_rung": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "host_ceiling": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "cpu_pressure_max": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "top_rung_overrides": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "required": [
+            "coordinators",
+            "top_rung",
+            "host_ceiling",
+            "cpu_pressure_max",
+            "top_rung_overrides"
+          ],
+          "additionalProperties": false
+        },
+        "reservations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title_prefix": {
+                "type": "string"
+              },
+              "first_executor_exempt_from_host_ceiling": {
+                "type": "boolean",
+                "enum": [
+                  true
+                ]
+              },
+              "exempt_executors": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4
+              }
+            },
+            "required": [
+              "title_prefix",
+              "first_executor_exempt_from_host_ceiling"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "neon": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "order": {
+              "type": "string",
+              "enum": [
+                "last-resort",
+                "first-eligible"
+              ],
+              "default": "last-resort"
+            },
+            "expires_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "route_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": false
+        },
+        "codex_boost": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "per_coordinator_cap": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "host_ceiling": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "priority_host_ceiling": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "cap_overrides": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "required": [
+            "enabled",
+            "per_coordinator_cap",
+            "host_ceiling",
+            "priority_host_ceiling"
+          ],
+          "additionalProperties": false
+        },
+        "weekly_rules": {
+          "type": "object",
+          "properties": {
+            "timezone": {
+              "type": "string"
+            },
+            "reserved_accounts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\S+$"
+              }
+            },
+            "reserved_weekdays": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6
+              }
+            },
+            "keep_share": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "keep_until_weekday": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            },
+            "keep_until_hour": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 23
+            },
+            "keep_suspended_until": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "timezone",
+            "reserved_accounts",
+            "reserved_weekdays",
+            "keep_share",
+            "keep_until_weekday",
+            "keep_until_hour"
+          ],
+          "additionalProperties": false
+        },
+        "wip": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "trial_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "actor_prefixes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+$"
+              }
+            }
+          },
+          "required": [
+            "enabled",
+            "cap",
+            "actor_prefixes"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "per_coordinator_cap",
+        "host_ceiling",
+        "unknown_data_max",
+        "use_account_pool",
+        "provider",
+        "ladder",
+        "priority",
+        "reservations"
+      ],
+      "additionalProperties": false
+    },
+    "seats": {
+      "type": "object",
+      "properties": {
+        "routing_overlay": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "routing_overlay"
+      ],
+      "additionalProperties": false
+    },
+    "tracker": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "beads"
+          ]
+        },
+        "hub_dir": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string",
+          "pattern": "^[a-z]{2,8}$"
+        }
+      },
+      "required": [
+        "kind",
+        "hub_dir",
+        "prefix"
+      ],
+      "additionalProperties": false
+    },
+    "github": {
+      "type": "object",
+      "properties": {
+        "audit_owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "audit_owners"
+      ],
+      "additionalProperties": false
+    },
+    "public_guard": {
+      "type": "object",
+      "properties": {
+        "extra_patterns_file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "extra_patterns_file"
+      ],
+      "additionalProperties": false
+    },
+    "hosts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "unix_user": {
+            "type": "string",
+            "pattern": "^[a-z_][a-z0-9_-]*$"
+          },
+          "paths": {
+            "type": "object",
+            "properties": {
+              "bb.data_dir": {
+                "type": "string"
+              },
+              "approvals.document": {
+                "type": "string"
+              },
+              "rulings.ledger": {
+                "type": "string"
+              },
+              "seats.routing_overlay": {
+                "type": "string"
+              },
+              "tracker.hub_dir": {
+                "type": "string"
+              },
+              "public_guard.extra_patterns_file": {
+                "type": "string"
+              },
+              "waits.resolver_dirs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "instructions.local_overlay_dir": {
+                "type": "string"
+              },
+              "services.project_server.project_roots": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "state.root": {
+                "type": "string"
+              },
+              "state.waits_watch_dir": {
+                "type": "string"
+              },
+              "state.handoff_preview_dir": {
+                "type": "string"
+              },
+              "state.vizier_dir": {
+                "type": "string"
+              },
+              "state.receipts_dir": {
+                "type": "string"
+              },
+              "paths.transcripts_dir": {
+                "type": "string"
+              },
+              "paths.report_roots": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "paths.update_dir": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "integrations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "waits": {
+      "type": "object",
+      "properties": {
+        "resolvers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "resolver_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "resolvers",
+        "resolver_dirs"
+      ],
+      "additionalProperties": false
+    },
+    "instructions": {
+      "type": "object",
+      "properties": {
+        "local_overlay_dir": {
+          "type": "string"
+        },
+        "byte_budgets": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1024
+          }
+        }
+      },
+      "required": [
+        "local_overlay_dir",
+        "byte_budgets"
+      ],
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "accept_instruction_only": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "accept_instruction_only"
+      ],
+      "additionalProperties": false
+    },
+    "services": {
+      "type": "object",
+      "properties": {
+        "project_server": {
+          "type": "object",
+          "properties": {
+            "listen": {
+              "type": "string"
+            },
+            "project_roots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "listen",
+            "project_roots"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "project_server"
+      ],
+      "additionalProperties": false
+    },
+    "state": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "waits_watch_dir": {
+          "type": "string"
+        },
+        "handoff_preview_dir": {
+          "type": "string"
+        },
+        "vizier_dir": {
+          "type": "string"
+        },
+        "receipts_dir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "waits_watch_dir",
+        "handoff_preview_dir",
+        "vizier_dir",
+        "receipts_dir"
+      ],
+      "additionalProperties": false
+    },
+    "paths": {
+      "type": "object",
+      "properties": {
+        "transcripts_dir": {
+          "type": "string"
+        },
+        "report_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "update_dir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "transcripts_dir",
+        "report_roots",
+        "update_dir"
+      ],
+      "additionalProperties": false
+    },
+    "stewards": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "domain": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,31}$"
+          },
+          "bead": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "brief": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "bead"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "operator",
+    "bb",
+    "home",
+    "roles",
+    "escalation",
+    "approvals",
+    "rulings",
+    "executors",
+    "seats",
+    "tracker",
+    "github",
+    "public_guard",
+    "hosts",
+    "integrations",
+    "waits",
+    "instructions",
+    "coverage",
+    "services",
+    "state",
+    "paths",
+    "stewards"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aleph-orchestration/operator-v1"
+}

@@ -54,14 +54,16 @@ function alephFolderWithout(excludedId: string): string {
   const manifest = JSON.parse(
     readFileSync(manifestPath, "utf8"),
   ) as ManifestFile;
-  manifest.steps = manifest.steps.filter((step) => step.id !== excludedId);
+  const cut = manifest.steps.findIndex((step) => step.id === excludedId);
+  const removed = manifest.steps.slice(cut).map((step) => step.id);
+  manifest.steps = manifest.steps.slice(0, cut);
   writeFileSync(manifestPath, JSON.stringify(manifest));
   const checksPath = join(folder, "step-checks.json");
   const checks = JSON.parse(readFileSync(checksPath, "utf8")) as Record<
     string,
     unknown
   >;
-  delete checks[excludedId];
+  for (const id of removed) delete checks[id];
   writeFileSync(checksPath, JSON.stringify(checks));
   const frozenPath = join(folder, "frozen-upstream.json");
   const frozen = JSON.parse(readFileSync(frozenPath, "utf8"));
@@ -118,13 +120,12 @@ function upstreamFolderWithCandidate(tag: string, sql: string): string {
   return folder;
 }
 
-function lastAlephStepId(): string {
+function alephStepIdsFrom(firstId: string): string[] {
   const manifest = JSON.parse(
     readFileSync(join(sourceFolders.alephFolder, "manifest.json"), "utf8"),
   ) as ManifestFile;
-  const last = manifest.steps[manifest.steps.length - 1];
-  if (last === undefined) throw new Error("Manifest is empty");
-  return last.id;
+  const ids = manifest.steps.map((step) => step.id);
+  return ids.slice(ids.indexOf(firstId));
 }
 
 function backupsIn(directory: string): string[] {
@@ -134,8 +135,8 @@ function backupsIn(directory: string): string[] {
 }
 
 describe("A0016 thread roles migration", () => {
-  it("is the tail Aleph step", () => {
-    expect(lastAlephStepId()).toBe("A0016");
+  it("is followed only by the thread search revision step", () => {
+    expect(alephStepIdsFrom("A0016")).toEqual(["A0016", "A0017"]);
   });
 
   it("applies on top of A0015, backs up once and is a no-op on re-run", () => {

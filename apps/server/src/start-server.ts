@@ -19,6 +19,7 @@ import { toOptionalString } from "@bb/config/strings";
 import { createLogger } from "@bb/logger";
 import { isLogTransportFailure } from "@bb/logger/transport-failure";
 import {
+  createThreadSearchWorker,
   getAppSettings,
   getDisabledProviderIds,
   getStoredAlephInstallRequest,
@@ -224,6 +225,7 @@ export async function runServer(
   const hub = new NotificationHub();
   const walCheckpointer = startGatedWalCheckpointer({ db, hub, logger });
   walCheckpointer.attach(db.$client);
+  const threadSearchWorker = createThreadSearchWorker({ logger });
   const watchInterests = new WatchInterestCoordinator({ db, hub });
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
   const lifecycleDedupers = createLifecycleDedupers();
@@ -472,6 +474,7 @@ export async function runServer(
       terminalSessions,
       watchInterests,
       sharedPorts,
+      threadSearchWorker,
       walCheckpointer,
     },
     {
@@ -662,9 +665,11 @@ export async function runServer(
           resolve();
         });
       });
+      const threadSearchStopped = threadSearchWorker.stop();
       await tunnelIngress.closeAll();
       await closeWebSockets();
       await closeServer;
+      await threadSearchStopped;
       await walCheckpointer.stop();
     })();
     return shutdownPromise;

@@ -20,6 +20,7 @@ import {
   dropPluginFailureLabelColumns,
   dropQueueWakeColumns,
   dropThreadRolesTable,
+  dropThreadSearchRevision,
   dropThreadRunStateTables,
   dropThreadStatusChangedAtColumn,
   dropQueuedMessageEditHeldUntilColumn,
@@ -134,6 +135,7 @@ it.each([false, true])(
       dropThreadRunStateTables(db);
       dropPluginFailureLabelColumns(db);
       dropQueueWakeColumns(db);
+      dropThreadSearchRevision(db);
       dropThreadRolesTable(db);
       migrate(db);
       migrate(db);

@@ -1,0 +1,143 @@
+schema = "aleph-orchestration/operator-v1"
+
+[operator]
+id = "alex"
+display_name = "Alex"
+unix_user = "alex"
+timezone = "America/New_York"
+presence_window_seconds = 1200
+root_shell_assumed = false
+
+[bb]
+cli = "bb"
+data_dir = "~/.bb"
+server_url = "http://127.0.0.1:47320"
+
+[home]
+project_name = "Loom"
+task_prefix = "LM"
+
+[roles.vizier]
+title_prefix = "Loom | vizier"
+
+[roles.registrar]
+enabled = false
+title_prefix = "Loom | registrar"
+
+[roles.coordinator]
+title_regex = '^[^|]*\|\s*coordinator'
+
+[roles.steward]
+title_format = "{home} | {domain} steward ({bead})"
+
+[escalation]
+card_label = "needs-alex"
+via = "vizier"
+
+[approvals]
+document = "~/.config/aleph-orchestration/approvals.md"
+keep_list = ["*"]
+
+[rulings]
+ledger = "~/.local/state/aleph-orchestration/rulings.jsonl"
+id_prefix = "r"
+attribution_ids = ["alex"]
+
+[executors]
+per_coordinator_cap = 2
+host_ceiling = 7
+unknown_data_max = 1
+use_account_pool = "auto"
+
+[executors.provider]
+low_headroom_switch = 0.25
+reserve = 0.125
+pace_penalty = 0.1875
+stale_seconds = 1500
+
+[[executors.ladder]]
+floor = 0.625
+allowed = 4
+floor_inclusive = false
+
+[[executors.ladder]]
+floor = 0.375
+allowed = 2
+floor_inclusive = true
+
+[[executors.ladder]]
+floor = 0.125
+allowed = 1
+floor_inclusive = false
+
+[executors.priority]
+coordinators = []
+top_rung = 5
+host_ceiling = 13
+cpu_pressure_max = 40.0
+
+[executors.priority.top_rung_overrides]
+"Shop |" = 8
+
+[seats]
+routing_overlay = "~/.config/aleph-orchestration/routing.overlay.yaml"
+
+[tracker]
+kind = "beads"
+hub_dir = "~/tracker"
+prefix = "ax"
+
+[github]
+audit_owners = []
+
+[public_guard]
+extra_patterns_file = ""
+
+[[hosts]]
+name = "devbox"
+role = "canonical"
+unix_user = "alex"
+
+[hosts.paths]
+"bb.data_dir" = "~/.bb"
+
+[integrations]
+
+[waits]
+resolvers = []
+resolver_dirs = []
+
+[instructions]
+local_overlay_dir = "~/.config/aleph-orchestration/instructions.d"
+
+[instructions.byte_budgets]
+"AGENTS.md" = 32000
+
+[coverage]
+accept_instruction_only = []
+
+[services.project_server]
+listen = "127.0.0.1:47321"
+project_roots = ["~/projects"]
+
+[state]
+root = "~/.local/state/aleph-orchestration"
+waits_watch_dir = ""
+handoff_preview_dir = ""
+vizier_dir = ""
+receipts_dir = ""
+
+[paths]
+transcripts_dir = ""
+report_roots = []
+update_dir = ""
+
+[[stewards]]
+domain = "maintenance"
+bead = "ax-12"
+thread_id = ""
+brief = "~/.config/aleph-orchestration/stewards/maintenance.md"
+
+[[executors.reservations]]
+title_prefix = "Pack |"
+first_executor_exempt_from_host_ceiling = true

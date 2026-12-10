@@ -22,6 +22,7 @@ import {
   setSkippedAppUpdate,
   listRunningThreads,
   setAppSettings,
+  createThreadSearchWorker,
   startWalCheckpointer,
   type DbConnection,
 } from "@bb/db";
@@ -354,6 +355,7 @@ export async function createTestAppHarness(
     },
   });
   const walCheckpointer = startWalCheckpointer({ logger });
+  const threadSearchWorker = createThreadSearchWorker({ logger });
   const deps: ServerAppDeps = {
     alephUpdate: alephUpdateService ?? null,
     appUpdate,
@@ -398,6 +400,7 @@ export async function createTestAppHarness(
     terminalSessions,
     watchInterests,
     sharedPorts,
+    threadSearchWorker,
     walCheckpointer,
   };
   enableDeferredWorkTrackingForTesting(config);
@@ -419,6 +422,7 @@ export async function createTestAppHarness(
       clearAllThreadProvisionSchedules();
       setPluginEnvironmentProviderBridge(undefined);
       await pluginService.stop();
+      await threadSearchWorker.stop();
       await walCheckpointer.stop();
       await rm(dataDir, {
         recursive: true,
