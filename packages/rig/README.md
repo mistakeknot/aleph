@@ -55,7 +55,10 @@ Sources are retained under the target. Source package versions must match the
 rig. Dependency installation disables lifecycle scripts; dependencies requiring
 those scripts need separate preparation. The native runtime builds plugin
 entry points when it next starts. Skill source files are copied into the target's
-global skill roots; replaced skills are retained under `rig-retained`.
+global skill roots; replaced skills are retained under `rig-retained`. Export records an
+unmanaged skill's native relative path as `directory`, which apply uses as the
+destination under each target's skill root (relative, no `..`); entries without
+`directory` keep the id as the directory name.
 
 Pool configuration is unsupported when the target lacks the account-pool plugin.
 Reference bindings are retained separately in `rig-secret-references.json` and
@@ -122,7 +125,7 @@ export. A filtered rig is not a share-safe artifact; inspect it before sharing.
 | metadata.name                 | Portable rig name                                                                          |
 | compatibility.extensionPoints | Required native extension points; nonempty requirements refuse activation until verifiable |
 | plugins                       | IDs, sources, versions, enabled state, settings, and requires                              |
-| skills                        | IDs, sources, and targets: bb, claude, codex, or agents                                    |
+| skills                        | IDs, sources, targets (bb, claude, codex, or agents), optional native `directory`          |
 | agents.claude                 | Native settings object and native hooks object                                             |
 | agents.codex                  | Native TOML settings object and native hooks.json object                                   |
 | accountPool                   | Settings and accounts with id, provider, credential reference, and native config           |
