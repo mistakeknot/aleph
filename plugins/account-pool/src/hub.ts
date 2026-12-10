@@ -51,7 +51,7 @@ const DEFAULT_REFRESH_URL = "https://platform.claude.com/v1/oauth/token";
 const DEFAULT_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const DEFAULT_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
 const DEFAULT_USAGE_REFRESH_INTERVAL_MS = 5 * 60 * 1_000;
-const EXHAUSTED_USAGE_REFRESH_INTERVAL_MS = 30 * 1_000;
+const ROUTING_USAGE_REFRESH_INTERVAL_MS = 30 * 1_000;
 const USAGE_FAILURE_INITIAL_BACKOFF_MS = 30 * 1_000;
 const USAGE_FAILURE_MAX_BACKOFF_MS = 5 * 60 * 1_000;
 const MAX_INLINE_HOLD_MS = 20_000;
@@ -65,6 +65,21 @@ const TRANSIENT_FAILURE_COOLDOWN_MS = 60_000;
 const MAX_FAILURE_DETAIL_BYTES = 1_024;
 const FAILURE_DISPOSAL_TIMEOUT_MS = 250;
 const AFFINITY_IDLE_TTL_MS = 65 * 60 * 1_000;
+
+function isUsageStale(quota: AccountQuota, now: number): boolean {
+  return (
+    quota.observedAt !== null &&
+    now - quota.observedAt >= DEFAULT_USAGE_REFRESH_INTERVAL_MS
+  );
+}
+
+function preferNonStaleUsage<T extends { quota: AccountQuota }>(
+  candidates: T[],
+  now: number,
+): T[] {
+  const nonStale = candidates.filter(({ quota }) => !isUsageStale(quota, now));
+  return nonStale.length > 0 ? nonStale : candidates;
+}
 
 function compareOrderKeys(
   left: readonly number[],
@@ -391,26 +406,33 @@ export class AccountPoolHub {
     candidateIds: ReadonlySet<string>,
     attempted: ReadonlySet<string>,
     family: ModelFamily,
-    signal?: AbortSignal,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const threshold = this.options.getSettings().switchThreshold;
+    const accounts = (await this.options.accounts.list()).filter(
+      (account) => candidateIds.has(account.id) && !attempted.has(account.id),
+    );
+    await this.refreshRoutingUsage(
+      accounts,
+      (quota, now) => isPastThreshold(quota, family, threshold, now),
+      signal,
+    );
+  }
+
+  private async refreshRoutingUsage(
+    accounts: readonly Account[],
+    shouldRefresh: (quota: AccountQuota, now: number) => boolean,
+    signal: AbortSignal,
   ): Promise<void> {
     const now = this.options.now();
-    const threshold = this.options.getSettings().switchThreshold;
-    const accounts = (await this.options.accounts.list()).filter((account) => {
-      if (
-        !candidateIds.has(account.id) ||
-        attempted.has(account.id) ||
-        !account.enabled ||
-        account.kind !== "oauth"
-      )
-        return false;
+    const refreshable = accounts.filter((account) => {
+      if (!account.enabled || account.kind !== "oauth") return false;
       const quota = this.options.quotas.get(account.id);
-      return (
-        quota.error === null && isPastThreshold(quota, family, threshold, now)
-      );
+      return quota.error === null && shouldRefresh(quota, now);
     });
     await this.refreshAccountsSequentiallyByProvider(
-      accounts,
-      EXHAUSTED_USAGE_REFRESH_INTERVAL_MS,
+      refreshable,
+      ROUTING_USAGE_REFRESH_INTERVAL_MS,
       false,
       signal,
     );
@@ -566,18 +588,20 @@ export class AccountPoolHub {
         if (active !== undefined) ids.add(active.accountId);
         continue;
       }
-      const open = this.eligibility(
+      const { eligible } = this.eligibility(
         accounts,
         provider,
         null,
         threshold,
         now,
         () => true,
-      )
-        .eligible.filter(
+      );
+      const open = preferNonStaleUsage(
+        eligible.filter(
           ({ quota }) => quota.heldUntil === null || quota.heldUntil <= now,
-        )
-        .map(({ account }) => account);
+        ),
+        now,
+      ).map(({ account }) => account);
       const warm = open.filter((account) => !this.coolingDown(account.id, now));
       const starts = warm.length > 0 ? warm : open;
       if (accountSelection === "spread") {
@@ -606,7 +630,7 @@ export class AccountPoolHub {
     };
     let previousAccountId: string | null = null;
     let failure: FailureSummary | null = null;
-    let usageRefreshed = false;
+    let exhaustedUsageRefreshed = false;
     const accounts = (await this.options.accounts.list()).filter(
       (account) => account.provider === adapter.provider,
     );
@@ -634,6 +658,10 @@ export class AccountPoolHub {
           );
         }
         transportProbe = attempt.probe;
+        await abortable(
+          this.refreshRoutingUsage(accounts, isUsageStale, signal),
+          signal,
+        );
       }
       while (attempted.size < candidateIds.size) {
         signal.throwIfAborted();
@@ -649,7 +677,7 @@ export class AccountPoolHub {
           signal,
         );
         if (
-          !usageRefreshed &&
+          !exhaustedUsageRefreshed &&
           (selected === null ||
             isPastThreshold(
               selected.quota,
@@ -658,7 +686,7 @@ export class AccountPoolHub {
               this.options.now(),
             ))
         ) {
-          usageRefreshed = true;
+          exhaustedUsageRefreshed = true;
           await abortable(
             this.refreshExhaustedUsage(candidateIds, attempted, family, signal),
             signal,
@@ -1098,8 +1126,11 @@ export class AccountPoolHub {
     );
     const pinnable = eligible === usable ? usable : accepted;
     const unattempted = eligible.filter(isUnattempted);
-    const candidates = unattempted.filter(
-      ({ quota }) => quota.heldUntil === null || quota.heldUntil <= now,
+    const candidates = preferNonStaleUsage(
+      unattempted.filter(
+        ({ quota }) => quota.heldUntil === null || quota.heldUntil <= now,
+      ),
+      now,
     );
     let binding =
       affinityKey === null ? undefined : this.affinityBindings.get(affinityKey);
@@ -1145,6 +1176,11 @@ export class AccountPoolHub {
         candidates.find((candidate) => candidate.account.id === account.id),
       )
       .find((candidate) => candidate !== undefined);
+    const preferNextForFreshUsage =
+      activeAccount !== undefined &&
+      next !== undefined &&
+      isUsageStale(activeAccount.quota, now) &&
+      !isUsageStale(next.quota, now);
     const selected =
       bound !== undefined && isUnattempted(bound)
         ? bound
@@ -1152,6 +1188,7 @@ export class AccountPoolHub {
           (!reorders &&
           boundAccountId === null &&
           previousAccountId === null &&
+          !preferNextForFreshUsage &&
           activeAccount !== undefined &&
           unattempted.includes(activeAccount)
             ? activeAccount
@@ -1203,6 +1240,7 @@ export class AccountPoolHub {
         ? selected === next
         : activeAccount === undefined ||
           active.accountId === selected.account.id ||
+          (preferNextForFreshUsage && selected === next) ||
           (active === routing.active && attempted.has(active.accountId)));
     return {
       ...selected,

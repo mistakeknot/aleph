@@ -144,11 +144,14 @@ can replace that rotation for new conversations and failovers:
   is spent first. Accounts with no known or an already passed reset sort last.
 
 Ties keep the priority order. The switch threshold, pins, family detours and
-retries work as above. When a request leaves an account after an HTTP 408, 500,
-502, 503, 504 or 529 response or a connection failure, these options sort that
-account last for one minute, so `first` does not try a failing account on
-every new conversation. A successful response on the account ends the minute
-early.
+retries work as above. For new conversations and failovers, usage observations
+at least five minutes old rank behind other accounts in the same quota tier.
+Before routing, the pool rechecks stale OAuth usage at most every 30 seconds
+per account and backs off after failures. When a request leaves an account after
+an HTTP 408, 500, 502, 503, 504 or 529 response or a connection failure, these
+options sort that account last for one minute, so `first` does not try a failing
+account on every new conversation. A successful response on the account ends
+the minute early.
 
 Accounts new conversations start on are `active: true` in
 `bb pool status --json` and `bb pool account list --json`, the Active column of

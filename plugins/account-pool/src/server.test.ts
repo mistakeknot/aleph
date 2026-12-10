@@ -8175,6 +8175,124 @@ describe("sequential pool recovery", () => {
     expect(upstreamCalls).toBe(3);
   });
 
+  it.each(["stay", "first", "spread", "expiring-first"] as const)(
+    "ranks stale usage last for a new conversation with accountSelection %s",
+    async (accountSelection) => {
+      let now = Date.now();
+      let signIns = 0;
+      let usageStatus = 200;
+      const calls: string[] = [];
+      const fixture = await createFixture({
+        upstreamUrl: "https://upstream.example",
+        source: "oauth",
+        priority: 1,
+        options: {
+          now: () => now,
+          usageUrl: "https://upstream.example/usage",
+          claudeLogin: async () =>
+            claudeCredentials({ accessToken: `account-${++signIns}` }),
+          fetch: async (input, init) => {
+            const { pathname } = new URL(String(input));
+            const auth = new Headers(init?.headers).get("authorization");
+            calls.push(`${pathname} ${auth}`);
+            if (pathname !== "/usage") return Response.json({});
+            const first = auth === "Bearer account-1";
+            return Response.json(
+              {
+                seven_day: {
+                  utilization: 10,
+                  resets_at: first ? "4102444800" : "4102531200",
+                },
+              },
+              { status: first ? usageStatus : 200 },
+            );
+          },
+        },
+      });
+      const send = async () => {
+        const response = await fixture.host.harness.behavior.fetchHttp(
+          "POST",
+          "/v1/messages",
+          { headers: authHeaders(fixture.key), body: "{}" },
+        );
+        expect(response.status).toBe(200);
+        await response.text();
+      };
+
+      now += 5 * 60_000 - 1;
+      await addExistingAccount(fixture, "claude", {
+        label: "Fresh",
+        priority: 2,
+      });
+      await fixture.host.harness.behavior.callRpc("config.set", {
+        accountSelection,
+      });
+      calls.length = 0;
+      await send();
+      expect(calls).toEqual(["/v1/messages Bearer account-1"]);
+
+      now += 1;
+      usageStatus = 503;
+      calls.length = 0;
+      await send();
+      expect(calls).toEqual([
+        "/usage Bearer account-1",
+        "/v1/messages Bearer account-2",
+      ]);
+    },
+  );
+
+  it("bounds stale usage rechecks and backs off after repeated failures", async () => {
+    let now = Date.now();
+    let usageStatus = 200;
+    let usageCalls = 0;
+    const fixture = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      source: "oauth",
+      options: {
+        now: () => now,
+        usageUrl: "https://upstream.example/usage",
+        claudeLogin: async () => claudeCredentials(),
+        fetch: async (input) => {
+          if (new URL(String(input)).pathname !== "/usage")
+            return Response.json({});
+          usageCalls++;
+          return Response.json(
+            usageCalls === 1
+              ? { seven_day: { utilization: 10, resets_at: "4102444800" } }
+              : {},
+            { status: usageStatus },
+          );
+        },
+      },
+    });
+    const send = async () => {
+      const response = await fixture.host.harness.behavior.fetchHttp(
+        "POST",
+        "/v1/messages",
+        { headers: authHeaders(fixture.key), body: "{}" },
+      );
+      expect(response.status).toBe(200);
+      await response.text();
+    };
+
+    expect(usageCalls).toBe(1);
+    for (const [advance, status, expectedCalls] of [
+      [5 * 60_000, 200, 2],
+      [29_999, 503, 2],
+      [1, 503, 3],
+      [29_999, 503, 3],
+      [1, 503, 4],
+      [59_999, 200, 4],
+      [1, 200, 5],
+    ] as const) {
+      now += advance;
+      usageStatus = status;
+      await send();
+      expect(usageCalls).toBe(expectedCalls);
+    }
+  });
+
   it("refreshes exhausted usage before refusing a request, at most every 30 seconds per account", async () => {
     let now = Date.now();
     let usagePercent = 100;
