@@ -130,45 +130,41 @@ export default async function plugin(bb: BbPluginApi) {
     if (signal.aborted) return;
     if (result.kind === "unavailable" || result.kind === "stale") {
       report.errors.push(result.error);
-      if (result.kind === "unavailable" || mode === "apply") {
-        store.recordRun({ kind: "provision", mode, at: Date.now(), report });
-        return report;
+    }
+    if (
+      result.kind !== "unavailable" &&
+      (result.kind !== "stale" || mode === "preview")
+    ) {
+      const actions = await planProvision({
+        snapshot: result.snapshot,
+        rows: store.layerSections(),
+        port,
+      });
+      if (signal.aborted) return;
+      if (result.kind !== "stale") {
+        return applyProvision({
+          mode,
+          actions,
+          store,
+          port,
+          now: Date.now(),
+          signal,
+        });
       }
-    }
-    if (!("snapshot" in result)) return report;
-    const actions = await planProvision({
-      snapshot: result.snapshot,
-      rows: store.layerSections(),
-      port,
-    });
-    if (signal.aborted) return;
-    if (result.kind === "stale") {
       report.actions = actions;
-      store.recordRun({ kind: "provision", mode, at: Date.now(), report });
-      return report;
     }
-    return applyProvision({
-      mode,
-      actions,
-      store,
-      port,
-      now: Date.now(),
-      signal,
-    });
+    store.recordRun({ kind: "provision", mode, at: Date.now(), report });
+    return report;
   }
   function run() {
     if (signal.aborted) return Promise.resolve(undefined);
     if (inFlight) return inFlight;
     const operation = enqueue(provision);
     inFlight = operation;
-    void operation.then(
-      () => {
-        inFlight = null;
-      },
-      () => {
-        inFlight = null;
-      },
-    );
+    const clearInFlight = () => {
+      inFlight = null;
+    };
+    void operation.then(clearInFlight, clearInFlight);
     return operation;
   }
   const json = (value: unknown, exitCode = 0) => ({
