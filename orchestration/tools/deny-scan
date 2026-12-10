@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Report every deny-pattern hit in a working tree or an outgoing commit range.
+
+The operator supplies the pattern file at run time; it is never committed. Rows
+use the pack scanner's format: rule id, scope (text or path), Python regex and
+description, separated by tabs. An optional operator TOML adds the instance rules
+that pack-leak-scan derives. A line may exempt named rules with
+hygiene:allow(rule-id[,rule-id]) followed by a reason of three or more letters or
+digits. Output names the rule and the location only, never the matched text.
+
+Exit status: 0 clean, 1 at least one hit, 2 unusable input.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import pack_scan
+
+MARKER = re.compile(r'hygiene:allow\(([A-Za-z0-9_,\- ]+)\)(.*)$')
+
+
+def exempt(line):
+    match = MARKER.search(line)
+    if not match or len(re.findall(r'[A-Za-z0-9]', match[2])) < 3:
+        return set()
+    return {part.strip() for part in match[1].split(',')}
+
+
+def hits(text, rules, scope):
+    lines = text.split('\n')
+    found = set()
+    for rule, applies, pattern in rules:
+        if applies != scope:
+            continue
+        for match in pattern.finditer(text):
+            number = text.count('\n', 0, match.start()) + 1
+            if rule not in exempt(lines[number - 1]):
+                found.add((rule, number))
+    return sorted(found, key=lambda item: (item[1], item[0]))
+
+
+def mask_beads(text, prefix):
+    if not prefix:
+        return text
+    pattern = r'\b' + re.escape(prefix) + r'-[a-z0-9]+(?:\.[0-9]+)*(?![\w.-])'
+    return re.sub(pattern, lambda match: ' ' * len(match[0]), text)
+
+
+def git(root, *args):
+    return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.PIPE)
+
+
+def decode(raw):
+    return raw.decode('utf-8', errors='surrogateescape')
+
+
+def scan_file(name, raw, link, location, rules):
+    report = [(rule, location + ':path') for rule, _ in hits(name, rules, 'path')]
+    content = decode(raw)
+    if link:
+        report.extend((rule, location + ':target') for rule, _ in hits(content, rules, 'path'))
+    report.extend((rule, '%s:%d' % (location, line)) for rule, line in hits(content, rules, 'text'))
+    return report
+
+
+def scan_tree(root, rules):
+    top = Path(decode(git(root, 'rev-parse', '--show-toplevel')).strip())
+    names = os.fsdecode(git(root, 'ls-files', '-z', '--full-name', '--cached', '--others', '--exclude-standard')).split('\x00')
+    report = []
+    for index, name in enumerate(sorted(set(names) - {''}), 1):
+        path = top / name
+        if any((top / parent).is_symlink() for parent in Path(name).parents):
+            continue
+        link = path.is_symlink()
+        if link:
+            raw = os.readlink(os.fsencode(path))
+        elif path.is_file():
+            raw = path.read_bytes()
+        else:
+            continue
+        report.extend(scan_file(name, raw, link, 'file-%d' % index, rules))
+    return report
+
+
+def scan_range(root, outgoing, rules):
+    base, head = pack_scan.resolve_range(root, outgoing)
+    git(root, 'merge-base', '--is-ancestor', base, head)
+    report = []
+    for commit in decode(git(root, 'rev-list', '--reverse', base + '..' + head)).splitlines():
+        message = decode(git(root, 'cat-file', 'commit', commit).partition(b'\n\n')[2])
+        explicit = hits(message, rules[:rules.explicit_count], 'text')
+        derived = hits(mask_beads(message, rules.bead_prefix), rules[rules.explicit_count:], 'text')
+        report += [(rule, '%s:message:%d' % (commit, line)) for rule, line in explicit + derived]
+        raw = git(root, 'diff-tree', '--root', '-m', '--no-commit-id', '--raw', '--no-abbrev', '--no-renames',
+                  '-r', '-z', '--diff-filter=AMT', commit)
+        records = iter(raw.split(b'\x00')[:-1])
+        changes = {}
+        for fields, path in zip(records, records, strict=True):
+            _, mode, _, oid, _ = fields.split()
+            if mode == b'160000':
+                continue
+            changes[os.fsdecode(path)] = (mode, oid)
+        for index, name in enumerate(sorted(changes), 1):
+            mode, oid = changes[name]
+            location = '%s:file-%d' % (commit, index)
+            report.extend(scan_file(name, git(root, 'cat-file', 'blob', oid), mode == b'120000', location, rules))
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--patterns', required=True)
+    parser.add_argument('--instance')
+    parser.add_argument('--root', default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument('--range')
+    args = parser.parse_args(argv)
+    try:
+        rules = pack_scan.patterns(args.patterns, args.instance)
+        report = scan_range(args.root, args.range, rules) if args.range else scan_tree(args.root, rules)
+    except (ValueError, OSError, OverflowError, RecursionError, re.error, subprocess.CalledProcessError):
+        print('deny-scan: unusable patterns, instance or git input', file=sys.stderr)
+        return 2
+    for rule, location in report:
+        print(rule + ' ' + location)
+    print('%d hits' % len(report) if report else 'clean', file=sys.stderr)
+    return 1 if report else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
