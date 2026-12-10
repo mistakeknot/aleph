@@ -55,7 +55,7 @@ class LeakTests(unittest.TestCase):
 
     def test_g2_creation_and_edit_exact_text(self):
         scan.scan_bytes(b'Generated with GPT-6.1 Sol', self.rules, 'attribution')
-        for text in ['body ' + 'thr_' + 'a' * 10, 'edit ' + 'OPS' + '-42']:
+        for text in ['body ' + 'thr_' + 'a' * 10, 'edit ' + 'LM' + '-42']:
             with self.assertRaises(scan.Leak):
                 scan.scan_bytes(text.encode(), self.rules, 'PR')
         receipt = {'mode': 'text', 'text_sha256': scan.sha(b'clean'), 'patterns_sha256': self.rules.digest, 'private': True, 'status': 'clean'}
@@ -97,9 +97,9 @@ class LeakTests(unittest.TestCase):
 
     def test_instance_denies_ports_home_and_steward_domains(self):
         source = (ROOT / 'tests/fixtures/alex-full.toml').read_text()
-        source = source.replace('project_name = "Ops"', 'project_name = "Workshop"').replace('task_prefix = "OPS"', 'task_prefix = "AX"').replace('maintenance', 'field-care')
+        source = source.replace('project_name = "Loom"', 'project_name = "Workshop"').replace('task_prefix = "LM"', 'task_prefix = "AX"').replace('maintenance', 'field-care')
         fixture = __import__('orch_config').read_toml(source.encode())
-        source = source.replace(fixture['bb']['server_url'], 'http://127.0.0.1:45671/status').replace(fixture['services']['autarch_serve']['listen'], '127.0.0.1:45672')
+        source = source.replace(fixture['bb']['server_url'], 'http://127.0.0.1:45671/status').replace(fixture['services']['project_server']['listen'], '127.0.0.1:45672')
         instance = self.root / 'instance.toml'
         instance.write_text(source)
         rules = scan.patterns(self.patterns, instance)

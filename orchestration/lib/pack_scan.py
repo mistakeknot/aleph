@@ -20,6 +20,26 @@ class Rules(list):
     pass
 
 
+def read_instance(raw):
+    import orch_config
+    value = orch_config.read_toml(raw)
+    schema = orch_config.schema('operator-v1.schema.json')['properties']
+    service = schema['services']['properties']['project_server']
+    schema['services'] = {'type': 'object', 'additionalProperties': service}
+    schema['state'] = {'type': 'object', 'required': ['root'], 'additionalProperties': {'type': 'string'}}
+    if 'waits' not in value:
+        names = {'type': 'array', 'items': {'type': 'string'}}
+        schema['integrations']['properties'] = dict.fromkeys(('waits_resolvers', 'waits_resolver_dirs'), names)
+    paths = schema['hosts']['items']['properties']['paths']
+    paths.update(properties={}, additionalProperties={'type': ['string', 'array'], 'items': {'type': 'string'}})
+    required = ['operator', 'bb', 'home', 'roles', 'approvals', 'rulings', 'executors',
+                'tracker', 'github', 'state', 'paths', 'services']
+    orch_config.validate(value, {'type': 'object', 'properties': schema, 'required': required})
+    if not value['services']:
+        raise ValueError('empty services')
+    return value
+
+
 def patterns(path, instance=None):
     raw = Path(path).read_bytes()
     rules = Rules()
@@ -31,12 +51,12 @@ def patterns(path, instance=None):
         if len(parts) != 4 or parts[1] not in ['text', 'path']:
             raise ValueError('invalid private pattern row')
         rules.append((parts[0], parts[1], re.compile(parts[2])))
+    rules.explicit_count = len(rules)
     rules.extend([('thread-id', 'text', re.compile(r'\bthr_[a-z0-9]{8,}\b')), ('card-key', 'text', re.compile(r'\b[A-Z]{2,8}-[0-9]+\b(?!\.[0-9])'))])
     extra = b''
     if instance:
-        import orch_config
         extra = Path(instance).read_bytes()
-        value = orch_config.read_toml(extra)
+        value = read_instance(extra)
         rules.bead_prefix = value['tracker']['prefix']
         rules.append(('instance-ruling-id', 'text', re.compile(r'\b' + re.escape(value['rulings']['id_prefix']) + r'\d+\b', re.IGNORECASE)))
         literals = [value['operator']['id'], value['operator']['unix_user'], value['operator']['display_name']]
@@ -53,7 +73,8 @@ def patterns(path, instance=None):
         literals += [value['roles'][x]['title_prefix'] for x in ['vizier', 'registrar']]
         literals += [value['home']['project_name'], value['home']['task_prefix']]
         literals += [entry['domain'] for entry in value.get('stewards', [])]
-        ports = [urlparse(value['bb']['server_url']).port, value['services']['autarch_serve']['listen'].rsplit(':', 1)[-1]]
+        ports = [urlparse(value['bb']['server_url']).port]
+        ports.extend(service['listen'].rsplit(':', 1)[-1] for service in value['services'].values())
         literals += [str(port) for port in ports if port is not None and str(port).isdecimal()]
         for section in ['bb', 'approvals', 'rulings', 'state', 'paths']:
             for val in value[section].values():
@@ -67,11 +88,12 @@ def patterns(path, instance=None):
 
 
 def scan_message(raw, rules, location):
+    scan_bytes(raw, rules[:rules.explicit_count], location)
     if rules.bead_prefix:
         text = raw.decode('utf-8', errors='replace')
         pattern = r'\b' + re.escape(rules.bead_prefix) + r'-[a-z0-9]+(?:\.[0-9]+)*(?![\w.-])'
         raw = re.sub(pattern, lambda match: ' ' * len(match[0]), text).encode()
-    scan_bytes(raw, rules, location)
+    scan_bytes(raw, rules[rules.explicit_count:], location)
 
 
 def scan_bytes(raw, rules, location, scope='text'):

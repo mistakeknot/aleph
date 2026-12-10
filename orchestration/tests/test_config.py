@@ -34,8 +34,8 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(result['source_sha256'], c.sha((ROOT / name).read_bytes()))
 
     def test_unknown_and_cross_fields(self):
-        for old, new in [(b'presence_window_seconds = 900', b'presence_window_seconds = 1'),
-                         (b'reserve = 0.10', b'reserve = 0.20'),
+        for old, new in [(b'presence_window_seconds = 1200', b'presence_window_seconds = 1'),
+                         (b'reserve = 0.125', b'reserve = 0.20'),
                          (b'floor = 0.60', b'floor = 0.01'),
                          (b'allowed = 1', b'allowed = 9'),
                          (b'host_ceiling = 8', b'host_ceiling = 1'),
@@ -48,11 +48,21 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse(self.source + b'\n[privileged]\nenabled = true\n')
 
+    def test_integration_names_belong_to_the_operator(self):
+        self.assertEqual(self.parse()['integrations'], {})
+        section = b'[integrations]\n'
+        for setting, expected in [(b'root = true', {'root': True}), (b'custom = false', {'custom': False})]:
+            value = self.parse(self.source.replace(section, section + setting + b'\n'))
+            self.assertEqual(value['integrations'], expected)
+            c.validate(value, c.schema('operator-normalized-v1.schema.json'))
+        with self.assertRaises(ValueError):
+            self.parse(self.source.replace(section, section + b'custom = "yes"\n'))
+
     def test_roles_without_role_words_and_ambiguity(self):
-        value = self.parse(self.source.replace(b'Ops | vizier', b'Ops | command'))
-        self.assertEqual(c.roles_for_title(value, 'Ops | command'), ['vizier'])
-        value['roles']['registrar'] = {'enabled': True, 'title_prefix': 'Ops | command'}
-        self.assertEqual(c.roles_for_title(value, 'Ops | command'), ['vizier', 'registrar'])
+        value = self.parse(self.source.replace(b'Loom | vizier', b'Loom | command'))
+        self.assertEqual(c.roles_for_title(value, 'Loom | command'), ['vizier'])
+        value['roles']['registrar'] = {'enabled': True, 'title_prefix': 'Loom | command'}
+        self.assertEqual(c.roles_for_title(value, 'Loom | command'), ['vizier', 'registrar'])
         self.assertEqual(c.roles_for_title(value, 'ordinary'), [])
         self.assertEqual(c.roles_for_title(value, 'execute task'), ['executor'])
 

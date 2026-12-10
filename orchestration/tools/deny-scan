@@ -11,6 +11,7 @@ digits. Output names the rule and the location only, never the matched text.
 Exit status: 0 clean, 1 at least one hit, 2 unusable input.
 """
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -55,19 +56,34 @@ def git(root, *args):
 
 
 def decode(raw):
-    return raw.decode('utf-8', errors='replace')
+    return raw.decode('utf-8', errors='surrogateescape')
+
+
+def scan_file(name, raw, link, location, rules):
+    report = [(rule, location + ':path') for rule, _ in hits(name, rules, 'path')]
+    content = decode(raw)
+    if link:
+        report.extend((rule, location + ':target') for rule, _ in hits(content, rules, 'path'))
+    report.extend((rule, '%s:%d' % (location, line)) for rule, line in hits(content, rules, 'text'))
+    return report
 
 
 def scan_tree(root, rules):
     top = Path(decode(git(root, 'rev-parse', '--show-toplevel')).strip())
-    names = decode(git(root, 'ls-files', '-z', '--full-name', '--cached', '--others', '--exclude-standard')).split('\x00')
+    names = os.fsdecode(git(root, 'ls-files', '-z', '--full-name', '--cached', '--others', '--exclude-standard')).split('\x00')
     report = []
-    for name in sorted(set(names) - {''}):
+    for index, name in enumerate(sorted(set(names) - {''}), 1):
         path = top / name
-        if not path.is_file():
+        if any((top / parent).is_symlink() for parent in Path(name).parents):
             continue
-        report += [(rule, name + ':path') for rule, _ in hits(name, rules, 'path')]
-        report += [(rule, '%s:%d' % (name, line)) for rule, line in hits(decode(path.read_bytes()), rules, 'text')]
+        link = path.is_symlink()
+        if link:
+            raw = os.readlink(os.fsencode(path))
+        elif path.is_file():
+            raw = path.read_bytes()
+        else:
+            continue
+        report.extend(scan_file(name, raw, link, 'file-%d' % index, rules))
     return report
 
 
@@ -76,14 +92,21 @@ def scan_range(root, outgoing, rules):
     git(root, 'merge-base', '--is-ancestor', base, head)
     report = []
     for commit in decode(git(root, 'rev-list', '--reverse', base + '..' + head)).splitlines():
-        message = mask_beads(decode(git(root, 'show', '-s', '--format=%B', commit)), rules.bead_prefix)
-        report += [(rule, '%s:message:%d' % (commit, line)) for rule, line in hits(message, rules, 'text')]
-        names = decode(git(root, 'diff-tree', '--root', '-m', '--no-commit-id', '--name-only', '-r', '-z',
-                           '--diff-filter=ACMRT', commit)).split('\x00')
-        for name in sorted(set(names) - {''}):
-            report += [(rule, '%s:%s:path' % (commit, name)) for rule, _ in hits(name, rules, 'path')]
-            blob = decode(git(root, 'show', commit + ':' + name))
-            report += [(rule, '%s:%s:%d' % (commit, name, line)) for rule, line in hits(blob, rules, 'text')]
+        message = decode(git(root, 'cat-file', 'commit', commit).partition(b'\n\n')[2])
+        explicit = hits(message, rules[:rules.explicit_count], 'text')
+        derived = hits(mask_beads(message, rules.bead_prefix), rules[rules.explicit_count:], 'text')
+        report += [(rule, '%s:message:%d' % (commit, line)) for rule, line in explicit + derived]
+        raw = git(root, 'diff-tree', '--root', '-m', '--no-commit-id', '--raw', '--no-abbrev', '--no-renames',
+                  '-r', '-z', '--diff-filter=AMT', commit)
+        records = iter(raw.split(b'\x00')[:-1])
+        changes = {}
+        for fields, path in zip(records, records, strict=True):
+            _, mode, _, oid, _ = fields.split()
+            changes[os.fsdecode(path)] = (mode, oid)
+        for index, name in enumerate(sorted(changes), 1):
+            mode, oid = changes[name]
+            location = '%s:file-%d' % (commit, index)
+            report.extend(scan_file(name, git(root, 'cat-file', 'blob', oid), mode == b'120000', location, rules))
     return report
 
 
@@ -97,9 +120,8 @@ def main(argv=None):
     try:
         rules = pack_scan.patterns(args.patterns, args.instance)
         report = scan_range(args.root, args.range, rules) if args.range else scan_tree(args.root, rules)
-    except (ValueError, OSError, re.error, subprocess.CalledProcessError) as exc:
-        print('deny-scan: ' + ('git failed' if isinstance(exc, subprocess.CalledProcessError) else str(exc)),
-              file=sys.stderr)
+    except (ValueError, OSError, OverflowError, RecursionError, re.error, subprocess.CalledProcessError):
+        print('deny-scan: unusable patterns, instance or git input', file=sys.stderr)
         return 2
     for rule, location in report:
         print(rule + ' ' + location)

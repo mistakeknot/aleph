@@ -21,14 +21,14 @@
     "unknown_data_max": 0,
     "use_account_pool": "auto",
     "provider": {
-      "low_headroom_switch": 0.3,
-      "reserve": 0.1,
-      "pace_penalty": 0.15,
-      "stale_seconds": 1800
+      "low_headroom_switch": 0.5,
+      "reserve": 0.25,
+      "pace_penalty": 0.25,
+      "stale_seconds": 900
     },
     "ladder": [
       {
-        "floor": 0.1,
+        "floor": 0.25,
         "allowed": 1,
         "floor_inclusive": false
       }
@@ -37,7 +37,7 @@
       "coordinators": [],
       "top_rung": 1,
       "host_ceiling": 1,
-      "cpu_pressure_max": 50.0,
+      "cpu_pressure_max": 25.0,
       "top_rung_overrides": {}
     },
     "reservations": []
@@ -56,28 +56,22 @@
   "public_guard": {
     "extra_patterns_file": ""
   },
-  "integrations": {
-    "sonnerie": false,
-    "quilan": false,
-    "waits_resolvers": [
-      "gh",
-      "bb-thread",
-      "citadel",
-      "bb-tasks"
-    ],
-    "waits_resolver_dirs": []
+  "integrations": {},
+  "waits": {
+    "resolvers": [],
+    "resolver_dirs": []
   },
   "instructions": {
     "local_overlay_dir": "~/.config/aleph-orchestration/instructions.d",
     "byte_budgets": {
-      "AGENTS.md": 40000
+      "AGENTS.md": 32768
     }
   },
   "coverage": {
     "accept_instruction_only": []
   },
   "services": {
-    "autarch_serve": {
+    "project_server": {
       "listen": "127.0.0.1:45002",
       "project_roots": [
         "~/projects"
@@ -87,7 +81,7 @@
   "state": {
     "root": "~/.local/state/aleph-orchestration",
     "waits_watch_dir": "",
-    "handoff_rehearse_dir": "",
+    "handoff_preview_dir": "",
     "vizier_dir": "",
     "receipts_dir": ""
   },

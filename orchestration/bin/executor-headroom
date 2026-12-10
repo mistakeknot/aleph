@@ -67,7 +67,7 @@ Rules:
     not counted as "another". `--wip-override BEAD --wip-reason WHY` (both required) spawns
     past the cap for an urgent fix or owner-requested work and writes a note on BEAD; a failed
     note refuses the spawn. With wip.trial_days the cap lapses that many days after the first
-    enforcement (stamp file wip-trial-start in the state directory); an unreadable stamp keeps the
+    enforcement for that trial configuration; an unreadable stamp keeps the
     cap on. A bd outage fails open and is recorded in the decision.
   * Binding limit: every decision names the limit that refused it in `binding`: pool (the
     ladder, the account pool or a priority top rung allows no more), cap (per_coordinator_cap
@@ -109,6 +109,7 @@ import calendar
 import json
 import decimal
 import fractions
+import hashlib
 import os
 import re
 import signal
@@ -234,8 +235,7 @@ def util_windows(acct, now=None):
 
 
 def state_root():
-    """The state directory: $EXECUTOR_HEADROOM_STATE, else ~/.local/state/executor-headroom."""
-    return os.environ.get("EXECUTOR_HEADROOM_STATE") or os.path.expanduser("~/.local/state/executor-headroom")
+    return os.environ.get("EXECUTOR_HEADROOM_STATE") or os.path.join(policy_lib.state_home(), "executor-headroom")
 
 
 FORECAST_FRESH_S = 3 * 3600
@@ -251,8 +251,8 @@ _RUNOUT = False
 
 def forecast_windows():
     """The windows of the shared forecast file, or [] when it is missing, stale or unreadable (fail open: the
-    rules then apply as before, never looser). Read once per pool decision, never by running agent-cli, which
-    takes about a minute. The file is forecast.json in the state directory unless EXECUTOR_HEADROOM_FORECAST names
+    rules then apply as before, never looser). Read once per pool decision.
+    The file is forecast.json in the state directory unless EXECUTOR_HEADROOM_FORECAST names
     another one (a regular file only); whatever writes it is a separate unit."""
     global _FORECAST
     if _FORECAST is not None:
@@ -435,11 +435,14 @@ def reserved_day(now, rules):
 def next_keep_deadline(now, rules):
     """The next keep_until_weekday at keep_until_hour:00 in the rules' timezone strictly after now, in epoch ms."""
     t = rules_time(now, rules)
-    cand = (t + datetime.timedelta(days=(rules.keep_until_weekday - t.weekday()) % 7)).replace(
-        hour=rules.keep_until_hour, minute=0, second=0, microsecond=0)
-    if cand <= t:
-        cand += datetime.timedelta(days=7)
-    return int(cand.timestamp() * 1000)
+    offset = (rules.keep_until_weekday - t.weekday()) % 7
+    for days in (offset - 7, offset, offset + 7):
+        day = t.date() + datetime.timedelta(days=days)
+        wall = datetime.datetime.combine(day, datetime.time(rules.keep_until_hour), rules.timezone)
+        for fold in (0, 1):
+            moment = int(wall.replace(fold=fold).timestamp() * 1000)
+            if moment > now:
+                return moment
 
 
 def keep_deadline_text(rules):
@@ -490,8 +493,7 @@ def neon_quota_log():
     explicit = os.environ.get("EXECUTOR_HEADROOM_NEON_QUOTA_LOG")
     if explicit:
         return explicit
-    root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    return os.path.join(root, "neon", "quota.jsonl")
+    return os.path.join(policy_lib.state_home(), "neon", "quota.jsonl")
 
 
 def neon_quota_status(now):
@@ -822,8 +824,11 @@ def governor_cap(provider, now, path=None, priority=False):
     if provider != "claude":
         return None, ""
     gpath = path or os.environ.get("EXECUTOR_HEADROOM_GOVERNOR") or os.path.join(state_root(), GOVERNOR_NAME)
+    def read_governor():
+        with open(gpath) as stream:
+            return json.load(stream)
     try:
-        g = _once(("governor", gpath), lambda: json.load(open(gpath)))
+        g = _once(("governor", gpath), read_governor)
         age = now / 1000.0 - float(g["updated_at"])
         cap = g.get("allowed_max")
         if age > GOVERNOR_FRESH_S or cap is None:
@@ -963,7 +968,7 @@ def wip_beads(coordinator, policy):
 
 def wip_stamp_roots():
     explicit = os.environ.get("EXECUTOR_HEADROOM_STATE")
-    roots = [explicit or os.path.expanduser("~/.local/state/executor-headroom")]
+    roots = [state_root()]
     storage = os.environ.get("BB_THREAD_STORAGE")  # hygiene:allow(bb-data-path) environment variable name only, no machine path
     if not explicit and storage and os.path.isabs(storage):
         roots.append(os.path.join(storage, "executor-headroom"))
@@ -993,15 +998,21 @@ def read_stamp(path, now):
     return value
 
 
-def wip_trial_start(now):
+def wip_trial_roots(policy):
+    identity = [os.path.realpath(bd_dir(policy)), policy.wip.trial_s, policy.wip.cap, sorted(set(policy.wip.actor_prefixes))]
+    scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return [os.path.join(root, "trials", scope) for root in wip_stamp_roots()]
+
+
+def wip_trial_start(now, roots):
     """Trial start in ms: the earliest valid stamp found in any state root, else a new stamp
     written atomically in the first writable root. None when no valid stamp can be read or
     written (the caller then keeps the cap on)."""
-    found = [v for v in (read_stamp(os.path.join(r, WIP_STAMP), now) for r in wip_stamp_roots())
+    found = [v for v in (read_stamp(os.path.join(r, WIP_STAMP), now) for r in roots)
              if v is not None]
     if found:
         return min(found)
-    for root in wip_stamp_roots():
+    for root in roots:
         try:
             os.makedirs(root, exist_ok=True)
             fd = os.open(os.path.join(root, WIP_STAMP), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -1018,13 +1029,13 @@ def wip_trial_start(now):
     return None
 
 
-def lapsed_marker_exists():
-    return any(os.path.exists(os.path.join(r, WIP_LAPSED)) for r in wip_stamp_roots())
+def lapsed_marker_exists(roots):
+    return any(os.path.exists(os.path.join(r, WIP_LAPSED)) for r in roots)
 
 
-def write_lapsed_marker(now):
+def write_lapsed_marker(now, roots):
     """Best effort: record that the trial lapsed, in the first writable root."""
-    for root in wip_stamp_roots():
+    for root in roots:
         try:
             os.makedirs(root, exist_ok=True)
             with open(os.path.join(root, WIP_LAPSED), "w") as f:
@@ -1060,11 +1071,12 @@ def wip_gate(rec, coordinator, now, policy, bead=None, override=None, reason=Non
     cap = wip.cap
     start = None
     if wip.trial_s is not None:
-        if lapsed_marker_exists():
+        roots = wip_trial_roots(policy)
+        if lapsed_marker_exists(roots):
             return dict(rec, wip=dict(state="lapsed", cap=cap))
-        start = wip_trial_start(now)
+        start = wip_trial_start(now, roots)
         if start is not None and now - start > wip.trial_s * 1000:
-            write_lapsed_marker(now)
+            write_lapsed_marker(now, roots)
             return dict(rec, wip=dict(state="lapsed", cap=cap))
     title = ""
     try:
@@ -1302,7 +1314,7 @@ def log_decision(rec, now):
     directory is writable the caller stays fail-closed. The log is only appended to and
     pick() never reads it, so the fallback location changes no cap."""
     explicit = os.environ.get("EXECUTOR_HEADROOM_STATE")
-    root = explicit or os.path.expanduser("~/.local/state/executor-headroom")
+    root = state_root()
     try:
         append_decision(root, rec, now)
         return True

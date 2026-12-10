@@ -30,9 +30,18 @@ consumer has reloaded. A failed reload never undoes publication.
 Design choices for fresh defaults: one executor and one host slot minimize load;
 unknown quota allows zero; no priorities, reservations or stewards are granted;
 keep_list contains only the wildcard, so all decisions stay with the operator.
+Fresh provider policy reserves a quarter of the window, applies a quarter-window
+pace penalty, switches below half headroom and treats samples older than 15
+minutes as stale. Priority work uses a 25% CPU pressure ceiling. The default
+instruction budget is 32 KiB. Set explicit values to retain a tuned policy.
 The synthetic example explicitly overrides the capacity defaults to exercise the
-contract. Identity, titles, home project and host names must be supplied. Base waits
-resolvers are enabled; extra resolver directories are empty. Empty optional paths
+contract. Identity, titles, home project and host names must be supplied. The
+`integrations` table maps operator-chosen names to boolean switches. It starts
+empty. Move resolver names to `waits.resolvers` and search directories to
+`waits.resolver_dirs`, including in host path overrides. Both lists start empty.
+Use `services.project_server` for the project listener and its roots.
+Move any handoff preview state path and host override to `state.handoff_preview_dir`.
+Empty optional paths
 disable features. State subdirectories derive from the state root. The operator's
 password-database home controls expansion; HOME never selects an identity.
 
@@ -86,7 +95,9 @@ outgoing commit message and every added or changed blob. --instance adds the rul
 pack-leak-scan derives from an operator TOML. A line may exempt named rules with
 hygiene:allow(rule-id[,rule-id]) followed by a reason of three or more letters or
 digits; a bare marker exempts nothing. Add a marker only for a value that is not deployment
-data, such as an environment variable name. Output names rules and locations only.
+data, such as an environment variable name. Reports identify files by their
+index in sorted path order. Both modes scan the stored target text of a symlink.
+Explicit rules see the original commit message even when instance rules are active.
 Exit status is 0 when clean, 1 when there is a hit, and 2 when the patterns,
 instance or git input is unusable. A push follows only a clean result.
 
@@ -102,3 +113,43 @@ forecast.json in the state directory), EXECUTOR_HEADROOM_NEON_QUOTA_LOG (default
 neon/quota.jsonl under the XDG state directory), EXECUTOR_HEADROOM_BD_DIR (bd
 working directory) and EXECUTOR_HEADROOM_WEEKLY_RULES=off (disables the weekly
 rules without editing the configuration).
+
+### Migrating an existing deployment
+
+Move the producer and reader of each file together, or point the reader at the
+existing file before enabling the new generation.
+
+| Control | Previous default location | New default and override |
+| --- | --- | --- |
+| Governor cap | The quota writer's home-state directory, in `throttle.json` | `governor.json` under the headroom state directory. Transfer the value of the writer's former state-file environment variable to `EXECUTOR_HEADROOM_GOVERNOR`. |
+| Forecast guard | The same writer directory, in `forecast.json` | `forecast.json` under the headroom state directory. An explicit `EXECUTOR_HEADROOM_FORECAST` still wins. |
+| Quota cooldown | The launcher's XDG state directory, in `quota.jsonl` | `neon/quota.jsonl` under the XDG state root. Set `EXECUTOR_HEADROOM_NEON_QUOTA_LOG` to retain the existing log. |
+
+Headroom state defaults to `executor-headroom/` under an absolute
+`XDG_STATE_HOME`, falling back to `~/.local/state`. The decision log and WIP
+trial records use that directory too. The watchdog uses the same XDG root for
+`executor-watchdog/`. Explicit state directory and file settings take precedence.
+Paths in an operator configuration, including the generation's state root and
+rulings ledger, expand from the configured login so activation is independent
+of the invoking shell's home and XDG environment.
+
+Weekly limits take effect when `executors.weekly_rules` is present. Migrate the
+former reserved-account and suspension environment settings to `reserved_accounts`
+and `keep_suspended_until`. The master off switch still disables both rules.
+Consumers of the old weekday-specific refusal reason should accept `reserved-day`.
+During a repeated hour the deadline is the next occurrence strictly after the
+decision instant. A skipped hour moves the deadline forward by the clock change.
+
+Enable WIP explicitly and set actor prefixes in `executors.wip.actor_prefixes`.
+The tracker directory must be populated for an enabled cap. The fresh default
+is `~/tracker`. Reads and override comments share the selected directory.
+Override comments record the supplied reason without a fixed trial label.
+Omit `trial_days` for a permanent cap. It ignores stamps and omits
+`trial_start_known`. Trial start and lapse records belong to the resolved tracker
+directory, trial duration, cap and set of actor prefixes. Changing any of these
+starts a separate trial. Returning to an earlier configuration resumes its trial.
+Unscoped records from the previous format do not carry forward.
+
+Set `executors.neon.route_id` before rendering an enabled route. An older frozen
+generation can still load, but selection requires that route ID. The pick result
+identifies the provider as `neon`. Launchers must use the configured route ID.

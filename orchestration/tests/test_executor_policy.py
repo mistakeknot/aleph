@@ -129,6 +129,7 @@ class ToolCase(unittest.TestCase):
         pace.start()
         self.addCleanup(pace.stop)
         self.addCleanup(patcher.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
         os.environ.pop('BB_THREAD_ID', None)
         os.environ.pop('EXECUTOR_HEADROOM_BD_DIR', None)
         os.environ.pop('EXECUTOR_HEADROOM_FORECAST', None)
@@ -907,10 +908,20 @@ class WeeklyRulesTests(ToolCase):
         share = S.WEEKLY_RULES['keep_share']
         self.assertEqual(EH.weekly_keep(self.weekly(deadline + 3600000), now, self.policy), share)
         self.assertEqual(EH.weekly_keep(self.weekly(deadline - 3600000), now, self.policy), 0.0)
+
         self.assertEqual(EH.weekly_keep(self.weekly(), now, self.policy), share)
         self.assertEqual(EH.weekly_keep(account(five=0.1), now, self.policy), 0.0)
         self.rules_policy(keep_share=0.0)
         self.assertEqual(EH.weekly_keep(self.weekly(), now, self.policy), 0.0)
+
+    def test_deadline_in_a_repeated_or_skipped_hour(self):
+        rules = self.rules_policy(timezone='Antarctica/Troll', keep_until_weekday=6, keep_until_hour=2).weekly_rules
+        def utc(day, hour, minute=0):
+            return int(datetime.datetime(*day, hour, minute, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        for day, now, expected in [(S.FOLD_DAY, (0, 30), 2), (S.FOLD_DAY, (1, 30), 2),
+                                   (S.GAP_DAY, (1, 30), 2)]:
+            with self.subTest(day=day, now=now):
+                self.assertEqual(EH.next_keep_deadline(utc(day, *now), rules), utc(day, expected))
 
     def test_the_keep_suspension_ends_at_its_timestamp(self):
         now = self.at()
@@ -992,14 +1003,44 @@ class WipTests(ToolCase):
         self.wip(enabled='false')
         self.assertIsNone(self.policy.wip)
 
+    def test_wip_requires_a_tracker_after_host_overrides(self):
+        self.wip()
+        text = self.config.read_text()
+        for invalid in (text.replace(str(self.hub), ''), text.replace('[hosts.paths]', '[hosts.paths]\n"tracker.hub_dir" = ""')):
+            self.config.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, 'hub_dir'):
+                Store(self.config.parent).render(self.config)
+        with self.assertRaisesRegex(ValueError, 'hub_dir'):
+            executor_policy.Policy(tomllib.loads(text)['executors'], '')
+
+    def test_a_changed_trial_gets_its_own_start_and_lapse(self):
+        self.beads(['c1'] * S.WIP_CAP)
+        now = now_ms()
+        def gate(at):
+            return EH.wip_gate({'spawn': True, 'reason': 'ok'}, 'c1', at, self.policy)['wip']['state']
+        self.wip(extra='trial_days = %d' % S.WIP_TRIAL_DAYS)
+        end = now + (S.WIP_TRIAL_DAYS + 1) * DAY_MS
+        self.assertNotEqual(gate(now), 'lapsed')
+        self.assertEqual(gate(end), 'lapsed')
+        self.wip(extra='trial_days = %d' % (S.WIP_TRIAL_DAYS + 1))
+        self.assertNotEqual(gate(end), 'lapsed')
+        self.wip(extra='trial_days = %d' % S.WIP_TRIAL_DAYS)
+        with patch.dict(os.environ, EXECUTOR_HEADROOM_BD_DIR=str(self.root)):
+            self.assertNotEqual(gate(end), 'lapsed')
+        self.assertEqual(gate(end), 'lapsed')
+
     def test_the_cap_refuses_at_the_configured_count(self):
         self.wip()
+        state = Path(EH.state_root())
+        state.mkdir()
+        (state / EH.WIP_LAPSED).touch()
         self.beads(['c1'] * S.WIP_CAP)
         d = self.gate()
         self.assertFalse(d['spawn'])
         self.assertEqual(d['binding'], 'wip-cap')
         self.assertIn('(cap %d)' % S.WIP_CAP, d['reason'])
         self.assertNotIn(', trial', d['reason'])
+        self.assertNotIn('trial_start_known', d['wip'])
 
     def test_below_the_cap_spawns_and_reports_the_count(self):
         self.wip()
@@ -1025,8 +1066,8 @@ class WipTests(ToolCase):
 
     def test_a_trial_lapses_after_the_configured_days(self):
         self.wip(extra='trial_days = %d' % S.WIP_TRIAL_DAYS)
-        state = self.root / 'hstate'
-        state.mkdir()
+        state = Path(EH.wip_trial_roots(self.policy)[0])
+        state.mkdir(parents=True)
         (state / EH.WIP_STAMP).write_text('%d\n' % (now_ms() - (S.WIP_TRIAL_DAYS + 1) * DAY_MS))
         self.beads(['c1'] * S.WIP_CAP)
         d = self.gate()
@@ -1142,17 +1183,17 @@ class DenyScanTests(unittest.TestCase):
         (self.repo / 'notes.txt').write_text('plain text\nzebra-42 here\n')
         r = self.scan()
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stdout, 'synthetic-word notes.txt:2\n')
+        self.assertEqual(r.stdout, 'synthetic-word file-1:2\n')
         self.assertNotIn('zebra', r.stdout + r.stderr)
 
     def test_an_untracked_file_is_scanned(self):
         (self.repo / 'draft.txt').write_text('zebra-7\n')
-        self.assertEqual(self.scan().stdout, 'synthetic-word draft.txt:1\n')
+        self.assertEqual(self.scan().stdout, 'synthetic-word file-1:1\n')
 
     def test_a_marker_with_a_reason_exempts_only_its_line(self):
         marker = 'hygiene:%s(synthetic-word) fixture text' % 'allow'
         (self.repo / 'notes.txt').write_text('zebra-1 %s\nzebra-2\n' % marker)
-        self.assertEqual(self.scan().stdout, 'synthetic-word notes.txt:2\n')
+        self.assertEqual(self.scan().stdout, 'synthetic-word file-1:2\n')
         bare = 'hygiene:%s(synthetic-word)' % 'allow'
         (self.repo / 'notes.txt').write_text('zebra-1 %s\n' % bare)
         self.assertEqual(self.scan().returncode, 1)
@@ -1163,7 +1204,7 @@ class DenyScanTests(unittest.TestCase):
         r = self.scan('--range', '%s..%s' % (base, head))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.splitlines(), ['synthetic-word %s:message:1' % head,
-                                                 'synthetic-word %s:later.txt:1' % head])
+                                                 'synthetic-word %s:file-1:1' % head])
         self.assertEqual(self.scan('--range', '%s..%s' % (head, head)).returncode, 0)
 
     def test_a_bad_pattern_row_exits_two(self):
@@ -1172,6 +1213,57 @@ class DenyScanTests(unittest.TestCase):
         r = self.scan(patterns=bad)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stdout, '')
+
+    def test_path_and_content_reports_redact_the_path_in_both_modes(self):
+        with self.patterns.open('a') as stream:
+            stream.write('file-rule\tpath\tzebra-[0-9]+\tsynthetic\n')
+        base = self.git('rev-parse', 'HEAD')
+        self.commit('zebra-17.txt', 'zebra-42\n', 'Add sample')
+        for args in [(), ('--range', base + '..HEAD')]:
+            r = self.scan(*args)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual({line.split()[0] for line in r.stdout.splitlines()}, {'file-rule', 'synthetic-word'})
+            self.assertNotIn('zebra', r.stdout + r.stderr)
+
+    def test_instance_cannot_hide_an_explicit_message_rule(self):
+        base = self.git('rev-parse', 'HEAD')
+        prefix = tomllib.loads(FIXTURE)['tracker']['prefix']
+        self.patterns.write_text('example-id\ttext\t' + prefix + '-abc\\.2\tsynthetic\n')
+        self.commit('notes.txt', 'safe', 'Mention ' + prefix + '-abc.2')
+        r = self.scan('--instance', str(ROOT / 'tests/fixtures/alex-full.toml'), '--range', base + '..HEAD')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('example-id ', r.stdout)
+
+    def test_symlinks_scan_target_bytes_and_never_the_referent(self):
+        with self.patterns.open('a') as stream:
+            stream.write('target-rule\tpath\tzebra-88\tsynthetic\n')
+        base = self.git('rev-parse', 'HEAD')
+        (self.root / 'external').write_text('zebra-11')
+        (self.repo / 'valid').symlink_to('../external')
+        (self.repo / 'dangling').symlink_to('zebra-93')
+        (self.root / 'zebra-88').touch()
+        (self.repo / 'existing').symlink_to('../zebra-88')
+        self.git('add', 'valid', 'dangling', 'existing')
+        self.git('commit', '-qm', 'Add sample links')
+        for args in [(), ('--range', base + '..HEAD')]:
+            r = self.scan(*args)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(len(r.stdout.splitlines()), 3)
+            self.assertIn('target-rule ', r.stdout)
+            self.assertNotIn('zebra', r.stdout + r.stderr)
+
+    def test_unusable_instance_returns_a_bounded_error(self):
+        instance = self.root / 'instance.toml'
+        bad = 'zebra-42' * 100
+        for source in ['', '[tracker]\nprefix = []', FIXTURE.replace('audit_owners = []', 'audit_owners = "' + bad + '"'),
+                       FIXTURE.replace('title_prefix = "Pack |"', 'title_prefix = []'),
+                       FIXTURE.replace('[integrations]', '[integrations]\nunknown = 77')]:
+            instance.write_text(source)
+            r = self.scan('--instance', str(instance))
+            self.assertEqual((r.returncode, r.stdout), (2, ''))
+            self.assertNotIn('Traceback', r.stderr)
+            self.assertNotIn('zebra', r.stderr)
+            self.assertLess(len(r.stderr), 100)
 
 
 class PickTests(ToolCase):
@@ -1294,6 +1386,27 @@ class PolicyLoadTests(ToolCase):
         self.assertEqual(err, '')
         self.assertTrue((self.root / '.local/state/executor-headroom/decisions.jsonl').is_file())
         self.assertFalse((storage / 'executor-headroom').exists())
+
+    def test_xdg_state_selects_the_log_governor_forecast_and_trial_root(self):
+        state = self.root / 'xdg'
+        with patch.dict(os.environ, XDG_STATE_HOME=str(state)):
+            os.environ.pop('EXECUTOR_HEADROOM_STATE')
+            self.assertEqual(Path(EH.state_root()), state / 'executor-headroom')
+            self.assertEqual(Path(EH.wip_stamp_roots()[0]), Path(EH.state_root()))
+            self.assertTrue(EH.log_decision({'spawn': False}, now_ms()))
+            root = Path(EH.state_root())
+            self.assertTrue((root / 'decisions.jsonl').exists())
+            now = now_ms()
+            os.environ.pop('EXECUTOR_HEADROOM_GOVERNOR')
+            (root / 'governor.json').write_text(json.dumps({'updated_at': now / 1000, 'allowed_max': 1}))
+            self.assertEqual(EH.governor_cap('claude', now)[0], 1)
+            (root / 'forecast.json').write_text('{"windows":[{"sample":true}]}')
+            self.assertEqual(EH._forecast_read(), [{'sample': True}])
+            os.environ.pop('EXECUTOR_HEADROOM_NEON_QUOTA_LOG')
+            log = state / 'neon/quota.jsonl'
+            log.parent.mkdir()
+            log.write_text(json.dumps({'time': now, 'outcome': 'failed', 'refusal_class': 'rate_limited'}) + '\n')
+            self.assertEqual(EH.neon_quota_status(now)['state'], 'cooling-down')
 
     def test_explicit_state_directory_never_falls_back(self):
         storage = self.root / 'thread'

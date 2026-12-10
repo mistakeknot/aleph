@@ -37,6 +37,8 @@ KEEP_DEADLINE_TEXT = 'Tuesday 09:00 Asia/Tokyo'
 WIP_CAP = 2
 WIP_ACTOR_PREFIXES = ['crew', 'deck']
 WIP_TRIAL_DAYS = 3
+FOLD_DAY = (2027, 10, 31)
+GAP_DAY = (2027, 3, 28)
 
 NEON_ROUTE_ID = 'synthetic-neon-route'
 

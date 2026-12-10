@@ -364,7 +364,10 @@
             },
             "order": {
               "type": "string",
-              "enum": ["last-resort", "first-eligible"],
+              "enum": [
+                "last-resort",
+                "first-eligible"
+              ],
               "default": "last-resort"
             },
             "expires_at": {
@@ -609,7 +612,7 @@
               "public_guard.extra_patterns_file": {
                 "type": "string"
               },
-              "integrations.waits_resolver_dirs": {
+              "waits.resolver_dirs": {
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -618,7 +621,7 @@
               "instructions.local_overlay_dir": {
                 "type": "string"
               },
-              "services.autarch_serve.project_roots": {
+              "services.project_server.project_roots": {
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -630,7 +633,7 @@
               "state.waits_watch_dir": {
                 "type": "string"
               },
-              "state.handoff_rehearse_dir": {
+              "state.handoff_preview_dir": {
                 "type": "string"
               },
               "state.vizier_dir": {
@@ -664,20 +667,20 @@
     },
     "integrations": {
       "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "waits": {
+      "type": "object",
       "properties": {
-        "sonnerie": {
-          "type": "boolean"
-        },
-        "quilan": {
-          "type": "boolean"
-        },
-        "waits_resolvers": {
+        "resolvers": {
           "type": "array",
           "items": {
             "type": "string"
           }
         },
-        "waits_resolver_dirs": {
+        "resolver_dirs": {
           "type": "array",
           "items": {
             "type": "string"
@@ -685,10 +688,8 @@
         }
       },
       "required": [
-        "sonnerie",
-        "quilan",
-        "waits_resolvers",
-        "waits_resolver_dirs"
+        "resolvers",
+        "resolver_dirs"
       ],
       "additionalProperties": false
     },
@@ -732,7 +733,7 @@
     "services": {
       "type": "object",
       "properties": {
-        "autarch_serve": {
+        "project_server": {
           "type": "object",
           "properties": {
             "listen": {
@@ -753,7 +754,7 @@
         }
       },
       "required": [
-        "autarch_serve"
+        "project_server"
       ],
       "additionalProperties": false
     },
@@ -766,7 +767,7 @@
         "waits_watch_dir": {
           "type": "string"
         },
-        "handoff_rehearse_dir": {
+        "handoff_preview_dir": {
           "type": "string"
         },
         "vizier_dir": {
@@ -779,7 +780,7 @@
       "required": [
         "root",
         "waits_watch_dir",
-        "handoff_rehearse_dir",
+        "handoff_preview_dir",
         "vizier_dir",
         "receipts_dir"
       ],
@@ -851,6 +852,7 @@
     "public_guard",
     "hosts",
     "integrations",
+    "waits",
     "instructions",
     "coverage",
     "services",

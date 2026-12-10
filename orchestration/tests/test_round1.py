@@ -28,7 +28,7 @@ class RoundOneTests(unittest.TestCase):
         a, b, *_ = self.ids
         plugin = self.root / 'plugin'
         plugin.mkdir(mode=0o700)
-        self.config.write_bytes(self.source.replace(b'waits_resolver_dirs = []', ('waits_resolver_dirs = [' + json.dumps(str(plugin)) + ']').encode()))
+        self.config.write_bytes(self.source.replace(b'resolver_dirs = []', ('resolver_dirs = [' + json.dumps(str(plugin)) + ']').encode()))
         a = self.store.render(self.config)
         self.store.apply(a)
         self.store.apply(b)

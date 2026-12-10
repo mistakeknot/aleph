@@ -38,7 +38,7 @@ a command word, `xargs`, `find -exec`, heredocs fed to other interpreters (pytho
 are not seen. This is a tripwire for ordinary agent commands, not a sandbox; the
 permission hooks stay the enforcement.
 
-State: ~/.local/state/executor-watchdog/ (override with EXECUTOR_WATCHDOG_DIR):
+State: executor-watchdog/ under the XDG state directory (override with EXECUTOR_WATCHDOG_DIR):
 state.json (per-thread last seq and progress marks), latest.json, latest.txt.
 Exit codes (as the rig helpers): 0 = measured, nothing flagged; 1 = measured,
 something flagged; 3 = could not look (bb failed or the operator configuration is
@@ -667,7 +667,7 @@ def roster(threads, include_all, policy):
 
 
 def state_dir():
-    return os.environ.get("EXECUTOR_WATCHDOG_DIR") or os.path.expanduser("~/.local/state/executor-watchdog")
+    return os.environ.get("EXECUTOR_WATCHDOG_DIR") or os.path.join(policy_lib.state_home(), "executor-watchdog")
 
 
 def load_state(path):

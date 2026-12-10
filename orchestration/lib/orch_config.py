@@ -97,6 +97,11 @@ def schema(name):
     return json.loads((ROOT / 'schema' / name).read_text())
 
 
+def validate_wip_tracker(executors, hub_dir):
+    if executors.get('wip', {}).get('enabled') and not hub_dir:
+        raise ValueError('config.tracker.hub_dir: required when WIP is enabled')
+
+
 def semantics(value):
     try:
         ZoneInfo(value['operator']['timezone'])
@@ -115,6 +120,7 @@ def semantics(value):
     except (KeyError, ValueError) as exc:
         raise ValueError('invalid steward title format') from exc
     e = value['executors']
+    validate_wip_tracker(e, value['tracker']['hub_dir'])
     neon = e.get('neon', {})
     if 'expires_at' in neon:
         timestamp_ms(neon['expires_at'], 'neon.expires_at')
@@ -145,9 +151,7 @@ def semantics(value):
         raise ValueError('codex boost cap override outside the boost cap and host ceiling')
     if len({s['domain'] for s in value['stewards']}) != len(value['stewards']):
         raise ValueError('duplicate steward domain')
-    if set(value['integrations']['waits_resolvers']) - {'gh', 'bb-thread', 'citadel', 'bb-tasks'}:
-        raise ValueError('unknown base resolver')
-    for address in [urlparse(value['bb']['server_url']).hostname, value['services']['autarch_serve']['listen'].rsplit(':', 1)[0].strip('[]')]:
+    for address in [urlparse(value['bb']['server_url']).hostname, value['services']['project_server']['listen'].rsplit(':', 1)[0].strip('[]')]:
         try:
             if not ipaddress.ip_address(address).is_loopback:
                 raise ValueError('service must be loopback')
@@ -155,14 +159,14 @@ def semantics(value):
             raise ValueError('service must be loopback') from exc
 
 
-PATH_KEYS = {'data_dir', 'document', 'ledger', 'routing_overlay', 'hub_dir', 'extra_patterns_file', 'waits_resolver_dirs', 'local_overlay_dir', 'project_roots', 'root', 'waits_watch_dir', 'handoff_rehearse_dir', 'vizier_dir', 'receipts_dir', 'transcripts_dir', 'report_roots', 'update_dir', 'brief'}
+PATH_KEYS = {'data_dir', 'document', 'ledger', 'routing_overlay', 'hub_dir', 'extra_patterns_file', 'resolver_dirs', 'local_overlay_dir', 'project_roots', 'root', 'waits_watch_dir', 'handoff_preview_dir', 'vizier_dir', 'receipts_dir', 'transcripts_dir', 'report_roots', 'update_dir', 'brief'}
 
 
 def expand_paths(value, user):
     for key, item in value.items():
         if key in PATH_KEYS:
             value[key] = [platform.expand(v, user) for v in item] if isinstance(item, list) else platform.expand(item, user)
-        elif isinstance(item, dict) and key != 'cap_overrides':
+        elif isinstance(item, dict) and key not in ('cap_overrides', 'integrations'):
             expand_paths(item, user)
         elif isinstance(item, list):
             for sub in item:
@@ -193,10 +197,10 @@ def normalize(source, commands=None, defaults=None):
     user = value['operator']['unix_user']
     expand_paths(value, user)
     state = value['state']
-    for key in ['waits_watch_dir', 'handoff_rehearse_dir', 'vizier_dir', 'receipts_dir']:
+    for key in ['waits_watch_dir', 'handoff_preview_dir', 'vizier_dir', 'receipts_dir']:
         if not state[key]:
             state[key] = str(Path(state['root']) / key.removesuffix('_dir').replace('_', '-'))
-    for directory in value['integrations']['waits_resolver_dirs']:
+    for directory in value['waits']['resolver_dirs']:
         stat = Path(directory).stat()
         if stat.st_uid != platform.account(user).pw_uid or stat.st_mode & 0o022 or not Path(directory).is_dir():
             raise ValueError('unsafe resolver directory')

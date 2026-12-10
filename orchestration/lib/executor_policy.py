@@ -45,6 +45,7 @@ class WipCap:
 
 class Policy:
     def __init__(self, executors, hub_dir):
+        config.validate_wip_tracker(executors, hub_dir)
         self.hub_dir = hub_dir
         provider = executors['provider']
         priority = executors['priority']
@@ -126,6 +127,11 @@ class Policy:
         if prefix is None:
             return None
         return prefix.rstrip(' |').strip().lower() or 'reserved'
+
+
+def state_home():
+    root = os.environ.get('XDG_STATE_HOME', '')
+    return root if os.path.isabs(root) else os.path.expanduser('~/.local/state')
 
 
 def config_path():

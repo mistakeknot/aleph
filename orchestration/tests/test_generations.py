@@ -274,7 +274,7 @@ class GenerationTests(unittest.TestCase):
                     raise ValueError('config reload pending')
                 if kind == 'adoption':
                     return inner.loaded['roles']['vizier']['title_prefix']
-                roots = inner.loaded['paths']['report_roots'] if kind == 'report' else inner.loaded['services']['autarch_serve']['project_roots']
+                roots = inner.loaded['paths']['report_roots'] if kind == 'report' else inner.loaded['services']['project_server']['project_roots']
                 if path not in roots:
                     raise ValueError('root excluded')
                 inner.reads.append(path)
@@ -287,23 +287,23 @@ class GenerationTests(unittest.TestCase):
         self.config.write_bytes(old)
         first = self.store.render(self.config)
         self.store.apply(first)
-        citadel, serve = Consumer(), Consumer()
-        citadel.reload()
+        reporter, serve = Consumer(), Consumer()
+        reporter.reload()
         serve.reload()
-        old_project = serve.loaded['services']['autarch_serve']['project_roots'][0]
-        new = old.replace(b'Ops | vizier', b'Ops | command').replace(b'project_roots = ["~/projects"]', b'project_roots = ["/tmp/new-projects"]').replace(b'/tmp/old-reports', b'/tmp/new-reports')
+        old_project = serve.loaded['services']['project_server']['project_roots'][0]
+        new = old.replace(b'Loom | vizier', b'Loom | command').replace(b'project_roots = ["~/projects"]', b'project_roots = ["/tmp/new-projects"]').replace(b'/tmp/old-reports', b'/tmp/new-reports')
         self.config.write_bytes(new)
         second = self.store.render(self.config)
         with self.assertRaisesRegex(ValueError, 'reload pending'):
-            self.store.apply(second, reloaders=[lambda: citadel.reload(fail=True)])
-        for consumer, kind, path in [(citadel, 'adoption', None), (serve, 'project', old_project), (citadel, 'report', '/tmp/old-reports')]:
+            self.store.apply(second, reloaders=[lambda: reporter.reload(fail=True)])
+        for consumer, kind, path in [(reporter, 'adoption', None), (serve, 'project', old_project), (reporter, 'report', '/tmp/old-reports')]:
             with self.assertRaisesRegex(ValueError, 'reload pending'):
                 consumer.access(kind, path)
-        citadel.deliver()
-        self.assertEqual(citadel.delivery_count, 1)
-        self.assertEqual(citadel.reads, [])
-        citadel.reload()
-        self.assertEqual(citadel.access('adoption'), 'Ops | command')
+        reporter.deliver()
+        self.assertEqual(reporter.delivery_count, 1)
+        self.assertEqual(reporter.reads, [])
+        reporter.reload()
+        self.assertEqual(reporter.access('adoption'), 'Loom | command')
         with self.assertRaisesRegex(ValueError, 'reload pending'):
             serve.access('project', '/tmp/new-projects')
         serve.reload()
@@ -311,7 +311,7 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'root excluded'):
             serve.access('project', old_project)
         with self.assertRaisesRegex(ValueError, 'root excluded'):
-            citadel.access('report', '/tmp/old-reports')
+            reporter.access('report', '/tmp/old-reports')
 
 
 if __name__ == '__main__':

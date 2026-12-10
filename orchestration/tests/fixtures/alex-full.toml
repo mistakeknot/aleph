@@ -14,15 +14,15 @@ data_dir = "~/.bb"
 server_url = "http://127.0.0.1:45001"
 
 [home]
-project_name = "Ops"
-task_prefix = "OPS"
+project_name = "Loom"
+task_prefix = "LM"
 
 [roles.vizier]
-title_prefix = "Ops | vizier"
+title_prefix = "Loom | vizier"
 
 [roles.registrar]
 enabled = false
-title_prefix = "Ops | registrar"
+title_prefix = "Loom | registrar"
 
 [roles.coordinator]
 title_regex = '^[^|]*\|\s*coordinator'
@@ -102,10 +102,10 @@ unix_user = "alex"
 "bb.data_dir" = "~/.bb"
 
 [integrations]
-sonnerie = false
-quilan = false
-waits_resolvers = ["gh", "bb-thread", "citadel", "bb-tasks"]
-waits_resolver_dirs = []
+
+[waits]
+resolvers = []
+resolver_dirs = []
 
 [instructions]
 local_overlay_dir = "~/.config/aleph-orchestration/instructions.d"
@@ -116,14 +116,14 @@ local_overlay_dir = "~/.config/aleph-orchestration/instructions.d"
 [coverage]
 accept_instruction_only = []
 
-[services.autarch_serve]
+[services.project_server]
 listen = "127.0.0.1:45002"
 project_roots = ["~/projects"]
 
 [state]
 root = "~/.local/state/aleph-orchestration"
 waits_watch_dir = ""
-handoff_rehearse_dir = ""
+handoff_preview_dir = ""
 vizier_dir = ""
 receipts_dir = ""
 
