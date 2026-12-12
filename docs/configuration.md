@@ -402,7 +402,14 @@ the flag is missing or disabled, or its variant is unknown. The assignment
 saved in `<dataDir>/setup-guide-assignment.json` is reused.
 `BB_SETUP_GUIDE_VARIANT` forces the variant for QA.
 
-**Anonymous usage telemetry.** PostHog events carry a random install id, app
+**Anonymous usage telemetry.** Aleph leaves `BB_POSTHOG_API_KEY` empty by
+default. If it is unset or empty, the server sends no usage events and
+does not fetch a setup-guide assignment. It uses `control` unless
+`BB_SETUP_GUIDE_VARIANT` overrides it, even with a saved assignment.
+Setting an explicit project key requires a restart and still respects
+`BB_TELEMETRY=false` and the user's privacy setting.
+
+PostHog events carry a random install id, app
 version, install kind, platform, OS release, architecture, and Node version.
 Every event sets `$process_person_profile: false`, so PostHog keeps no person
 profile for an install.

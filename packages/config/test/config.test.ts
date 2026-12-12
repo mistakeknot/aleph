@@ -296,6 +296,19 @@ describe("port helpers", () => {
 });
 
 describe("consumer-specific config", () => {
+  it("leaves PostHog disabled unless a project key is provided", () => {
+    for (const overrides of [{}, { BB_POSTHOG_API_KEY: "" }]) {
+      const config = loadServerConfig({
+        env: createServerRuntimeEnv(overrides),
+      });
+      expect(config.BB_POSTHOG_API_KEY.length).toBe(0);
+    }
+    const config = loadServerConfig({
+      env: createServerRuntimeEnv({ BB_POSTHOG_API_KEY: "example" }),
+    });
+    expect(config.BB_POSTHOG_API_KEY).toBe("example");
+  });
+
   it("builds server config from explicit runtime env", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({

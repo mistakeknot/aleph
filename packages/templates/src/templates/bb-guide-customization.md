@@ -479,6 +479,9 @@ inputs or stopping capture. Preview audio is never saved or transcribed.
 
 Telemetry
 
+Aleph sends no usage events and selects the setup guide locally unless
+`BB_POSTHOG_API_KEY` is set to a nonempty project key at startup.
+
 Anonymous usage telemetry is controlled by Settings → General → Privacy &
 diagnostics, `bb settings general telemetryEnabled false`, or SDK
 `system.updateGeneralSettings` with `telemetryEnabled`. The saved preference
