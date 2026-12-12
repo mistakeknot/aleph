@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createReadStream, writeFileSync } from "node:fs";
 import {
   mkdir,
@@ -6,6 +7,7 @@ import {
   readdir,
   realpath,
   rm,
+  stat,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -26,7 +28,11 @@ vi.mock("node:fs", async (importOriginal) => {
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, realpath: vi.fn(actual.realpath) };
+  return {
+    ...actual,
+    realpath: vi.fn(actual.realpath),
+    stat: vi.fn(actual.stat),
+  };
 });
 
 vi.mock("@bb/plugin-build", async (importOriginal) => {
@@ -46,6 +52,7 @@ describe("plugin server cache", () => {
   afterEach(async () => {
     vi.mocked(createReadStream).mockClear();
     vi.mocked(realpath).mockRestore();
+    vi.mocked(stat).mockRestore();
     vi.mocked(buildPluginServer).mockRestore();
     await Promise.all(
       tempDirs
@@ -262,6 +269,32 @@ describe("plugin server cache", () => {
     );
     await plugin.load();
     expect(plugin.builds()).toBe(2);
+  });
+
+  it("returns a valid artifact without a cache record when input and stage timestamps tie", async () => {
+    const plugin = await createPlugin({
+      "package.json": '{"name":"bb-plugin-cache-fixture","type":"module"}\n',
+      "server.ts": 'export default () => "tied-input";\n',
+    });
+    const input = join(plugin.rootDir, "server.ts");
+    const tiedTime = new Date(Math.floor(Date.now() / 1000) * 1000 + 60_123);
+    await utimes(input, tiedTime, tiedTime);
+    const source = await stat(input);
+    const stage = await stat(plugin.rootDir);
+    stage.mtimeMs = source.mtimeMs;
+    vi.mocked(stat).mockClear().mockResolvedValueOnce(stage);
+
+    const result = await plugin.load();
+    expect(vi.mocked(stat).mock.calls[0]?.[0]).toMatch(/[/\\]\.stage-/);
+    expect(result.source).toContain("tied-input");
+    expect(result.digest).toBe(
+      createHash("sha256").update(result.source).digest("hex"),
+    );
+    await expect(
+      readFile(join(dirname(result.path), "build.json")),
+    ).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
   it("keeps a successful build whose inputs cannot be recorded", async () => {
