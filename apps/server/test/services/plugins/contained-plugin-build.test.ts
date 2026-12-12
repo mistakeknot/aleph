@@ -1,5 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -39,6 +46,31 @@ vi.mock("../../../src/services/plugins/install-sources.js", () => ({
   runInstallCommand: async (command: string, args: string[]) =>
     (await run(command, args, { maxBuffer: 4 * 1024 * 1024 })).stdout,
 }));
+
+async function advanceFixtureClock(workDir: string, rootDir: string) {
+  const inputs = await Promise.all(
+    [rootDir, join(rootDir, "server.ts"), join(rootDir, "package.json")].map(
+      (path) => stat(path),
+    ),
+  );
+  const latest = Math.max(
+    ...inputs.flatMap(({ mtimeMs, ctimeMs }) =>
+      [mtimeMs, ctimeMs].map((time) =>
+        time % 1000 === 0 ? time + 2000 : time,
+      ),
+    ),
+  );
+  const marker = join(workDir, "clock-marker");
+  const deadline = performance.now() + 4000;
+  do {
+    await writeFile(marker, "");
+    if ((await stat(marker)).mtimeMs > latest) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } while (performance.now() < deadline);
+  throw new Error(
+    "Fixture filesystem clock did not advance past plugin inputs",
+  );
+}
 
 const buildRecord = z.object({ configKey: z.string() });
 
@@ -87,6 +119,7 @@ describe("contained plugin server build", () => {
     const inProcessData = join(workDir, "in-process-data");
     const containedData = join(workDir, "contained-data");
 
+    await advanceFixtureClock(workDir, rootDir);
     const inProcess = await buildCachedPluginServer({
       ...common,
       dataDir: inProcessData,
