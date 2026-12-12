@@ -949,6 +949,11 @@ message deleted and re-added with the same text at a new position cannot keep
 the old jump target, and the thread stays listed only if its other evidence
 still holds.
 
+Known and accepted limitation: the group total in a search result can be one
+too high if a thread outside the returned page is archived, deleted or hidden
+between the worker's read and the hydration step. The returned results
+themselves remain correct. This limitation was accepted.
+
 There is no down migration. An older binary refuses a database whose ledger
 lists `A0017`; the way back is the pre-migration backup the runner takes before
 the step, restored with the migration restore command.
