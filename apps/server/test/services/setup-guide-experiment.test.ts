@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadServerConfig } from "@bb/config/server";
 import type { SetupGuideVariant } from "@bb/server-contract";
 import {
   createSetupGuideExperiment,
@@ -10,6 +11,7 @@ import {
 } from "../../src/services/system/setup-guide-experiment.js";
 import {
   createNoopTelemetryService,
+  createTelemetryService,
   type TelemetryService,
 } from "../../src/services/system/telemetry.js";
 
@@ -95,6 +97,45 @@ describe("setup guide experiment", () => {
       .fn<typeof globalThis.fetch>()
       .mockResolvedValue(flagsResponse(body));
   }
+
+  it.each([
+    { label: "unset key", env: {}, consent: true },
+    { label: "empty key", env: { BB_POSTHOG_API_KEY: "" }, consent: true },
+    {
+      label: "opt-out",
+      env: { BB_POSTHOG_API_KEY: "example" },
+      consent: false,
+    },
+  ])("uses only local guide choices with $label", async ({ env, consent }) => {
+    const config = loadServerConfig({
+      env: {
+        BB_DATA_DIR: dataDir,
+        BB_SERVER_PORT: "49161",
+        BB_HOST_DAEMON_PORT: "49162",
+        NODE_ENV: "production",
+        ...env,
+      },
+    });
+    const telemetry = await createTelemetryService({
+      apiKey: config.BB_POSTHOG_API_KEY,
+      appInstall: null,
+      appSurface: "web",
+      appVersion: "1.2.3",
+      dataDir,
+      enabled: config.BB_TELEMETRY,
+      telemetryEnabled: consent,
+      logger: createTestLogger(),
+    });
+    expect(telemetry.isEnabled()).toBe(false);
+    const fetch = respondWith(flagBody({ variant: "new" }));
+    const experiment = await create({ fetch, telemetry });
+    await expect(experiment.resolve()).resolves.toEqual(DEFAULTS);
+    const forced = await create({ fetch, telemetry, override: "new" });
+    await expect(forced.resolve()).resolves.toEqual({
+      guide: { variant: "new", source: "override" },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it("uses the override without evaluating the flag", async () => {
     for (const telemetry of [

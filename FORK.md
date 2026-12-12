@@ -8,6 +8,13 @@ Aleph keeps bb's package names (`bb-app`, `@bb/desktop`, plugin packages) and
 command names (`bb`, `bb-app`). Only the version and this file identify the
 fork.
 
+## Telemetry
+
+Unlike upstream, Aleph ships without a PostHog project key. Unless an
+operator sets `BB_POSTHOG_API_KEY`, the server sends no usage events and
+selects the setup guide locally. An explicit key still respects the
+telemetry setting and the user's consent. See [configuration](docs/configuration.md).
+
 ## Versions
 
 Aleph releases are named `aleph-X.Y.Z`, for example `aleph-0.4.1`. `X.Y.Z` is
