@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -158,5 +159,91 @@ describe("resolveExtraWorkspaceWriteRoots", () => {
       sibling,
     ]);
     expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("accepts only .local/state/clavain inside home dot-directories", () => {
+    const state = path.join(homeDir, ".local", "state");
+    const clavain = path.join(state, "clavain");
+    const differentCase = path.join(state, "Clavain");
+    mkdirSync(differentCase, { recursive: true });
+    expect(resolve(differentCase)).toEqual([]);
+    renameSync(differentCase, clavain);
+
+    const refused = [
+      path.dirname(state),
+      state,
+      path.join(state, "other"),
+      path.join(state, "clavain-authority"),
+      path.join(state, "clavain2"),
+      path.join(state, ".clavain"),
+      path.join(state, ".hidden"),
+      path.join(clavain, "nested"),
+      path.join(homeDir, ".local", "share", "tool"),
+      path.join(homeDir, ".config", "tool"),
+      path.join(homeDir, ".codex"),
+      path.join(homeDir, ".claude"),
+      path.join(homeDir, ".ssh"),
+    ];
+    for (const dir of refused) mkdirSync(dir, { recursive: true });
+
+    expect(resolve([clavain, ...refused].join(path.delimiter))).toEqual([
+      clavain,
+    ]);
+    expect(logger.warn.mock.calls).toEqual(
+      [differentCase, ...refused].map((entry) => [
+        {
+          entry,
+          reason: "is inside a dot-directory of the home directory",
+          env: EXTRA_WORKSPACE_WRITE_ROOTS_ENV,
+        },
+        "Ignoring extra workspace-write root",
+      ]),
+    );
+  });
+
+  it("uses the symlink target to decide whether a state directory is allowed", () => {
+    const state = path.join(homeDir, ".local", "state");
+    const clavain = path.join(state, "clavain");
+    const other = path.join(state, "other");
+    const ssh = path.join(homeDir, ".ssh");
+    const alias = path.join(outside, "clavain-alias");
+    const otherAlias = path.join(outside, "other-alias");
+    mkdirSync(clavain, { recursive: true });
+    mkdirSync(other);
+    symlinkSync(clavain, alias, "dir");
+    symlinkSync(other, otherAlias, "dir");
+    expect(resolve(alias)).toEqual([clavain]);
+
+    renameSync(clavain, ssh);
+    symlinkSync(ssh, clavain, "dir");
+    expect(resolve([clavain, otherAlias].join(path.delimiter))).toEqual([]);
+
+    expect(warnedReasons()).toEqual([
+      "is inside a dot-directory of the home directory",
+      "is inside a dot-directory of the home directory",
+    ]);
+  });
+
+  it("allows clavain beside the bb data directory and refuses it when they overlap", () => {
+    const state = path.join(homeDir, ".local", "state");
+    const clavain = path.join(state, "clavain");
+    const host = path.join(state, "host");
+    dataDir = path.join(host, "data");
+    const inner = path.join(dataDir, "inner");
+    mkdirSync(clavain, { recursive: true });
+    mkdirSync(inner, { recursive: true });
+
+    expect(
+      resolve([host, dataDir, inner, clavain].join(path.delimiter)),
+    ).toEqual([clavain]);
+    dataDir = clavain;
+    expect(resolve([clavain, host].join(path.delimiter))).toEqual([]);
+    expect(warnedReasons()).toEqual([
+      "overlaps the bb data directory",
+      "overlaps the bb data directory",
+      "overlaps the bb data directory",
+      "overlaps the bb data directory",
+      "is inside a dot-directory of the home directory",
+    ]);
   });
 });

@@ -63,7 +63,10 @@ function refusalReason(args: {
   }
   if (isSameOrInside(args.homeDir, real)) {
     const firstSegment = path.relative(args.homeDir, real).split(path.sep)[0];
-    if (firstSegment?.startsWith(".")) {
+    if (
+      firstSegment?.startsWith(".") &&
+      real !== path.join(args.homeDir, ".local", "state", "clavain")
+    ) {
       return "is inside a dot-directory of the home directory";
     }
   }

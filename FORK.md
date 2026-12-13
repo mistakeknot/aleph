@@ -506,9 +506,13 @@ Beyond upstream, Aleph carries:
 - **Extra workspace-write roots.** `BB_EXTRA_WORKSPACE_WRITE_ROOTS` (off by
   default) lists extra directories, such as a shared Cargo build dir, that
   workspace-write threads of every provider may write to. The host daemon
-  validates the list once at startup, refusing roots that are a filesystem
-  root, contain home, sit in a home dot-directory or overlap the data dir,
-  and appends the rest after the thread storage root
+  validates the list once at startup. It refuses filesystem roots, home and
+  its ancestors, and paths that overlap the data dir. It also refuses paths
+  in home dot-directories unless the listed entry resolves to exactly
+  `~/.local/state/clavain`. Threads can write to the whole Clavain directory,
+  so list it only if it contains no keys, approval records, or other files
+  they must not modify. The daemon appends accepted roots after the thread
+  storage root
   (`apps/host-daemon/src/extra-workspace-write-roots.ts`,
   `runtime-manager.ts`).
 
