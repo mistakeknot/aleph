@@ -956,6 +956,17 @@ message deleted and re-added with the same text at a new position cannot keep
 the old jump target, and the thread stays listed only if its other evidence
 still holds.
 
+Known limitation, accepted: the worker counts every matching thread before the
+page limit is applied, and hydration lowers a group's `total` only for threads
+it drops from the returned page. If a matching thread outside that page is
+archived, deleted or hidden between the worker read and hydration, the group's
+`total` can be one too high (and the other group's one too low) per such
+thread, for that response only. The returned results stay correct, and the
+next search reports the right count. Fixing it would need a search-data
+generation that also changes when a thread's eligibility changes, which means
+a trigger on the threads table and a worker retry; the lag was accepted instead
+(bead mk-cst68.4).
+
 There is no down migration. An older binary refuses a database whose ledger
 lists `A0017`; the way back is the pre-migration backup the runner takes before
 the step, restored with the migration restore command.
