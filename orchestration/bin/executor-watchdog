@@ -46,13 +46,18 @@ unavailable); 2 = usage error.
 Phase 2 (timer, rig-health record) is a machine change and is not in this file.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 
@@ -673,13 +678,307 @@ def state_dir():
 def load_state(path):
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+_STATE_THREAD_LOCKS_GUARD = threading.Lock()
+_STATE_THREAD_LOCKS = {}
+_UNREADABLE_REPORT = object()
+_UNREADABLE_STATE = object()
+_UNSET = object()
+_META_REQUIRED_KEYS = (
+    "epoch_id",
+    "gen",
+    "last_all_commit_gen",
+    "last_report_ms",
+    "last_report_gen",
+    "state_sha256",
+    "state_ino",
+)
+
+
+def _valid_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _entry_gen(entry, epoch_id, current_gen):
+    """Return validated cursor generation for this epoch, or 0 for legacy/foreign/malformed entries."""
+    if not isinstance(entry, dict):
+        return 0
+    if "_epoch" in entry and entry.get("_epoch") != epoch_id:
+        return 0
+    raw_gen = entry.get("_gen")
+    if _valid_int(raw_gen) and 0 <= raw_gen <= current_gen:
+        return raw_gen
+    return 0
+
+
+def _cursor_predates_prune(entry, prev_epoch, prev_prune_gen):
+    """Return True if a cursor cannot be proved to have survived prev_prune_gen in prev_epoch."""
+    if not isinstance(entry, dict):
+        return True
+    if entry.get("_epoch") != prev_epoch:
+        return True
+    raw_gen = entry.get("_gen")
+    return not (_valid_int(raw_gen) and raw_gen >= prev_prune_gen)
+
+
+def _max_epoch_state_gen(state, epoch_id):
+    """Return highest positive integer _gen stamped for epoch_id in state, or 0."""
+    max_gen = 0
+    for v in state.values():
+        if not isinstance(v, dict):
+            continue
+        if v.get("_epoch") != epoch_id:
+            continue
+        g = v.get("_gen")
+        if _valid_int(g) and g > max_gen:
+            max_gen = g
+    return max_gen
+
+
+def _cursor_progress(ts):
+    """Comparable monotonic cursor progress tuple (seq, last_ms, last_progress_ms)."""
+    if not isinstance(ts, dict):
+        return (-1, -1, -1)
+    seq = ts.get("seq")
+    seq_val = seq if _valid_int(seq) and seq >= 0 else -1
+    last_ms = ts.get("last_ms")
+    last_val = last_ms if _valid_int(last_ms) and last_ms >= 0 else -1
+    prog_ms = ts.get("last_progress_ms")
+    prog_val = prog_ms if _valid_int(prog_ms) and prog_ms >= 0 else -1
+    return (seq_val, last_val, prog_val)
+
+
+def _get_state_thread_lock(lock_path):
+    key = os.path.realpath(lock_path)
+    with _STATE_THREAD_LOCKS_GUARD:
+        lock = _STATE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STATE_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _state_lock(d):
+    os.makedirs(d, exist_ok=True)
+    lock_path = os.path.join(d, "watchdog.lock")
+    with _get_state_thread_lock(lock_path):
+        with open(lock_path, "a+") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(path, text):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".watchdog.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _read_state_snapshot(path):
+    """Read state.json strictly from one fd; return (data, state_ino, state_sha256) or (_UNREADABLE_STATE, None, None)."""
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            raw_bytes = f.read()
+    except FileNotFoundError:
+        return {}, None, None
+    except OSError:
+        return _UNREADABLE_STATE, None, None
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _UNREADABLE_STATE, None, None
+    if not isinstance(data, dict):
+        return _UNREADABLE_STATE, None, None
+    return data, st.st_ino, hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _read_state_strict(path):
+    """Read state.json strictly; return {} if absent, or _UNREADABLE_STATE if unreadable/corrupt."""
+    data, _, _ = _read_state_snapshot(path)
+    return data
+
+
+def _save_state(d, state):
+    spath = os.path.join(d, "state.json")
+    _atomic_write_text(spath, json.dumps(state))
+    with open(spath, "rb") as f:
+        st = os.fstat(f.fileno())
+        raw_bytes = f.read()
+    return st.st_ino, hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _read_latest_report_ms(d):
+    """Return generated_ms from latest.json, None if absent, or _UNREADABLE_REPORT if unreadable/invalid."""
+    try:
+        with open(os.path.join(d, "latest.json")) as f:
+            prev_report = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return _UNREADABLE_REPORT
+    if not isinstance(prev_report, dict) or "generated_ms" not in prev_report:
+        return _UNREADABLE_REPORT
+    prev_ms = prev_report["generated_ms"]
+    if not _valid_int(prev_ms) or prev_ms < 0:
+        return _UNREADABLE_REPORT
+    return prev_ms
+
+
+def _read_meta_strict(d):
+    """Read and validate watchdog.meta.json strictly; return None if missing or corrupt."""
+    meta_path = os.path.join(d, "watchdog.meta.json")
+    try:
+        with open(meta_path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    for key in _META_REQUIRED_KEYS:
+        if key not in raw:
+            return None
+    epoch_id = raw["epoch_id"]
+    if not isinstance(epoch_id, str) or not epoch_id:
+        return None
+    gen = raw["gen"]
+    if not _valid_int(gen) or gen < 0:
+        return None
+    last_all_commit_gen = raw["last_all_commit_gen"]
+    if not _valid_int(last_all_commit_gen) or not (0 <= last_all_commit_gen <= gen):
+        return None
+    last_report_ms = raw["last_report_ms"]
+    if last_report_ms is not None and (not _valid_int(last_report_ms) or last_report_ms < 0):
+        return None
+    last_report_gen = raw["last_report_gen"]
+    if not _valid_int(last_report_gen) or not (0 <= last_report_gen <= gen):
+        return None
+    if last_report_ms is None and last_report_gen != 0:
+        return None
+    state_sha256 = raw["state_sha256"]
+    state_ino = raw["state_ino"]
+    if (state_sha256 is None) != (state_ino is None):
+        return None
+    if state_sha256 is None:
+        if gen != 0:
+            return None
+    else:
+        if (
+            not isinstance(state_sha256, str)
+            or len(state_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in state_sha256)
+        ):
+            return None
+        if not _valid_int(state_ino) or state_ino < 0:
+            return None
+    return dict(
+        epoch_id=epoch_id,
+        gen=gen,
+        last_all_commit_gen=last_all_commit_gen,
+        last_report_ms=last_report_ms,
+        last_report_gen=last_report_gen,
+        state_sha256=state_sha256,
+        state_ino=state_ino,
+    )
+
+
+def _save_meta(d, meta):
+    _atomic_write_text(os.path.join(d, "watchdog.meta.json"), json.dumps(meta))
+
+
+def _ensure_meta(d, state=None, state_ino=_UNSET, state_sha256=_UNSET):
+    """Load current valid metadata or initialize/heal a fresh epoch if missing, corrupt, or out of sync with disk."""
+    if state_ino is _UNSET or state_sha256 is _UNSET or state is None:
+        snap_state, snap_ino, snap_sha256 = _read_state_snapshot(os.path.join(d, "state.json"))
+        if snap_state is _UNREADABLE_STATE:
+            return None
+        if state is None:
+            state = snap_state
+        if state_ino is _UNSET:
+            state_ino = snap_ino
+        if state_sha256 is _UNSET:
+            state_sha256 = snap_sha256
+    meta = _read_meta_strict(d)
+    disk_report_ms = _read_latest_report_ms(d)
+    if meta is not None:
+        meta_gen = meta["gen"]
+        state_drift = (
+            meta["state_ino"] != state_ino
+            or meta["state_sha256"] != state_sha256
+        )
+        state_ahead = (
+            isinstance(state, dict)
+            and _max_epoch_state_gen(state, meta["epoch_id"]) > meta_gen
+        )
+        disk_report_ahead = (
+            disk_report_ms is not None
+            and disk_report_ms is not _UNREADABLE_REPORT
+            and (meta["last_report_ms"] is None or disk_report_ms > meta["last_report_ms"])
+        )
+        if not state_drift and not state_ahead and not disk_report_ahead:
+            return meta
+        prev_prune_gen = meta["last_all_commit_gen"]
+        if prev_prune_gen > 0 and isinstance(state, dict) and state:
+            prev_epoch = meta["epoch_id"]
+            filtered = {
+                k: v for k, v in state.items()
+                if isinstance(k, str)
+                and not _cursor_predates_prune(v, prev_epoch, prev_prune_gen)
+            }
+            if len(filtered) != len(state):
+                state_ino, state_sha256 = _save_state(d, filtered)
+                state.clear()
+                state.update(filtered)
+        if disk_report_ms is None or disk_report_ms is _UNREADABLE_REPORT:
+            healed_report_ms = meta["last_report_ms"]
+        elif meta["last_report_ms"] is None:
+            healed_report_ms = disk_report_ms
+        else:
+            healed_report_ms = max(meta["last_report_ms"], disk_report_ms)
+    else:
+        healed_report_ms = None if disk_report_ms is _UNREADABLE_REPORT else disk_report_ms
+    healed = dict(
+        epoch_id=secrets.token_hex(16),
+        gen=0,
+        last_all_commit_gen=0,
+        last_report_ms=healed_report_ms,
+        last_report_gen=0,
+        state_sha256=state_sha256,
+        state_ino=state_ino,
+    )
+    _save_meta(d, healed)
+    return healed
+
+
+def _abort_stale_commit(result, reason):
+    result["write_skipped"] = True
+    result["write_skip_reason"] = reason
+    print("executor-watchdog: skipped state/report write (%s)" % reason, file=sys.stderr)
+    return result
+
+
 def run(include_all, now=None, write=True, policy=None):
-    now = now or now_ms()
+    now = now_ms() if now is None else now
     if policy is None:
         try:
             policy = policy_lib.load()
@@ -687,22 +986,57 @@ def run(include_all, now=None, write=True, policy=None):
             raise RuntimeError("operator configuration unavailable: %s" % ex)
     d = state_dir()
     spath = os.path.join(d, "state.json")
-    state = load_state(spath)
+    if write:
+        with _state_lock(d):
+            raw_state, start_state_ino, start_state_sha256 = _read_state_snapshot(spath)
+            if raw_state is _UNREADABLE_STATE:
+                state = {}
+                start_meta = _read_meta_strict(d)
+                start_epoch_id = start_meta["epoch_id"] if start_meta is not None else None
+                snapshot_gen = start_meta["gen"] if start_meta is not None else 0
+                snapshot_last_all_commit_gen = start_meta["last_all_commit_gen"] if start_meta is not None else 0
+                snapshot_valid_keys = set()
+            else:
+                state = raw_state
+                start_meta = _ensure_meta(d, state, start_state_ino, start_state_sha256)
+                start_epoch_id = start_meta["epoch_id"]
+                snapshot_gen = start_meta["gen"]
+                snapshot_last_all_commit_gen = start_meta["last_all_commit_gen"]
+                snapshot_valid_keys = {
+                    k for k, v in state.items()
+                    if isinstance(k, str)
+                    and isinstance(v, dict)
+                    and _entry_gen(v, start_epoch_id, snapshot_gen) >= snapshot_last_all_commit_gen
+                }
+    else:
+        state = load_state(spath)
+        start_epoch_id = None
+        snapshot_gen = 0
+        snapshot_last_all_commit_gen = 0
+        snapshot_valid_keys = set()
     threads = bb_json(["thread", "list"])
-    report, seen = [], set()
+    report, seen, updated = [], set(), {}
     for t, parent in roster(threads, include_all, policy):
         if t.get("status") not in ("active", "error"):
             continue
         tid = t["id"]
         seen.add(tid)
-        ts = state.get(tid) or new_tstate()
+        raw_ts = state.get(tid)
+        if (
+            write
+            and start_epoch_id is not None
+            and snapshot_last_all_commit_gen > 0
+            and _entry_gen(raw_ts, start_epoch_id, snapshot_gen) < snapshot_last_all_commit_gen
+        ):
+            raw_ts = None
+        ts = raw_ts if isinstance(raw_ts, dict) and _valid_int(raw_ts.get("seq")) and raw_ts.get("seq") >= 0 else new_tstate()
         try:
             absorb(ts, fetch_events(tid, ts["seq"]), None)
         except Exception as ex:
             report.append(dict(thread=tid, title=t.get("title"), coordinator=parent.get("title"),
                                flags=[dict(kind="unreadable", detail=str(ex)[:160])]))
             continue
-        state[tid] = ts
+        updated[tid] = ts
         flags = evaluate(t, ts, now)
         if flags:
             report.append(dict(thread=tid, title=t.get("title"), coordinator=parent.get("title"),
@@ -710,19 +1044,121 @@ def run(include_all, now=None, write=True, policy=None):
     unreadable = sum(1 for r in report if any(f["kind"] == "unreadable" for f in r["flags"]))
     if seen and unreadable == len(seen):
         raise RuntimeError("could not read the event log of any of the %d executors" % len(seen))
-    state = {k: v for k, v in state.items() if k in seen}
     result = dict(generated_ms=now, scope="all" if include_all else "priority",
                   examined=len(seen), flagged=len(report), threads=report)
     if write:
-        os.makedirs(d, exist_ok=True)
-        tmp = spath + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(state, f)
-        os.replace(tmp, spath)
-        with open(os.path.join(d, "latest.json"), "w") as f:
-            json.dump(result, f, indent=1)
-        with open(os.path.join(d, "latest.txt"), "w") as f:
-            f.write(render(result))
+        with _state_lock(d):
+            meta = _read_meta_strict(d)
+            if meta is None:
+                return _abort_stale_commit(result, "meta_invalid_or_missing")
+            if start_epoch_id is None or meta["epoch_id"] != start_epoch_id:
+                return _abort_stale_commit(result, "epoch_mismatch")
+            if (
+                meta["last_all_commit_gen"] != snapshot_last_all_commit_gen
+                or snapshot_gen < meta["last_all_commit_gen"]
+            ):
+                return _abort_stale_commit(result, "superseded_by_all_scan")
+            if meta["gen"] < snapshot_gen:
+                return _abort_stale_commit(result, "meta_gen_regressed")
+            disk_state, disk_state_ino, disk_state_sha256 = _read_state_snapshot(spath)
+            if disk_state is _UNREADABLE_STATE:
+                return _abort_stale_commit(result, "unreadable_state")
+            if (
+                disk_state_ino != meta["state_ino"]
+                or disk_state_sha256 != meta["state_sha256"]
+            ):
+                return _abort_stale_commit(result, "state_meta_mismatch")
+            current_gen = meta["gen"]
+            max_state_gen = _max_epoch_state_gen(disk_state, start_epoch_id)
+            if max_state_gen > current_gen:
+                return _abort_stale_commit(result, "uncommitted_state_ahead")
+            if not snapshot_valid_keys.issubset(disk_state.keys()):
+                return _abort_stale_commit(result, "snapshot_cursor_missing_on_disk")
+            meta_report_ms = meta["last_report_ms"]
+            disk_report_ms = _read_latest_report_ms(d)
+            if disk_report_ms is _UNREADABLE_REPORT:
+                return _abort_stale_commit(result, "unreadable_latest_report")
+            disk_ahead = disk_report_ms is not None and (
+                meta_report_ms is None or disk_report_ms > meta_report_ms
+            )
+            if disk_ahead:
+                return _abort_stale_commit(result, "uncommitted_report_ahead")
+            if meta_report_ms is None:
+                effective_last_report_ms = disk_report_ms
+            elif disk_report_ms is None:
+                effective_last_report_ms = meta_report_ms
+            else:
+                effective_last_report_ms = max(meta_report_ms, disk_report_ms)
+            write_gen = max(current_gen, max_state_gen) + 1
+            last_all_gen = meta["last_all_commit_gen"]
+            merged = {}
+            disk_prev_gen = {}
+            for tid, prev in disk_state.items():
+                if not isinstance(tid, str) or not isinstance(prev, dict):
+                    continue
+                prev_gen = _entry_gen(prev, start_epoch_id, current_gen)
+                if prev_gen < last_all_gen:
+                    continue
+                disk_prev_gen[tid] = prev_gen
+                sanitized_prev = (
+                    prev
+                    if prev.get("_epoch") == start_epoch_id
+                    and _valid_int(prev.get("_gen"))
+                    and prev.get("_gen") == prev_gen
+                    else dict(prev, _gen=prev_gen, _epoch=start_epoch_id)
+                )
+                if include_all:
+                    if prev_gen > snapshot_gen or tid in seen:
+                        merged[tid] = dict(sanitized_prev, _gen=write_gen, _epoch=start_epoch_id)
+                else:
+                    merged[tid] = sanitized_prev
+            for tid, cur in updated.items():
+                prev = merged.get(tid)
+                prev_gen = disk_prev_gen.get(tid, 0)
+                cur_prog = _cursor_progress(cur)
+                prev_prog = _cursor_progress(prev)
+                if prev is None:
+                    merged[tid] = dict(cur, _gen=write_gen, _epoch=start_epoch_id)
+                elif prev_gen > snapshot_gen:
+                    if cur_prog > prev_prog:
+                        merged[tid] = dict(cur, _gen=write_gen, _epoch=start_epoch_id)
+                else:
+                    if include_all:
+                        if cur_prog >= prev_prog:
+                            merged[tid] = dict(cur, _gen=write_gen, _epoch=start_epoch_id)
+                    else:
+                        if cur_prog > prev_prog:
+                            merged[tid] = dict(cur, _gen=write_gen, _epoch=start_epoch_id)
+            last_report_gen = meta["last_report_gen"]
+            if effective_last_report_ms is None or now > effective_last_report_ms:
+                should_write_report = True
+            elif now == effective_last_report_ms:
+                should_write_report = write_gen >= last_report_gen
+            else:
+                should_write_report = False
+            next_all_commit_gen = write_gen if include_all else last_all_gen
+            new_state_ino, new_state_sha256 = _save_state(d, merged)
+            _save_meta(d, dict(
+                epoch_id=start_epoch_id,
+                gen=write_gen,
+                last_all_commit_gen=next_all_commit_gen,
+                last_report_ms=effective_last_report_ms,
+                last_report_gen=last_report_gen,
+                state_sha256=new_state_sha256,
+                state_ino=new_state_ino,
+            ))
+            if should_write_report:
+                _atomic_write_text(os.path.join(d, "latest.json"), json.dumps(result, indent=1))
+                _atomic_write_text(os.path.join(d, "latest.txt"), render(result))
+                _save_meta(d, dict(
+                    epoch_id=start_epoch_id,
+                    gen=write_gen,
+                    last_all_commit_gen=next_all_commit_gen,
+                    last_report_ms=now,
+                    last_report_gen=write_gen,
+                    state_sha256=new_state_sha256,
+                    state_ino=new_state_ino,
+                ))
     return result
 
 
@@ -730,6 +1166,8 @@ def render(result):
     ts = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(result["generated_ms"] / 1000))
     lines = ["executor-watchdog %s: scope=%s examined=%d flagged=%d (report only; nothing was stopped)"
              % (ts, result["scope"], result["examined"], result["flagged"])]
+    if result.get("write_skipped"):
+        lines.append("note: state/report write skipped (%s)" % result.get("write_skip_reason", "stale"))
     for r in result["threads"]:
         lines.append("%s  %s" % (r["thread"], r.get("title")))
         for f in r["flags"]:

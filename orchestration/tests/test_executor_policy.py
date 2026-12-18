@@ -1643,6 +1643,2700 @@ class PolicyLoadTests(ToolCase):
                    thread('p1', 'Prio | planner'), thread('e2', 'Executor', 'p1')]
         self.assertEqual(WD.roster(threads, True, policy), [])
 
+    def test_watchdog_priority_run_preserves_all_scope_cursors_and_atomic_concurrent_writes(self):
+        # ALEPH-3: A priority-only run must not wipe active non-priority thread cursors
+        # tracked by --all, and concurrent writers must not race on state.json.tmp or corrupt outputs.
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        events = {
+            'e1': [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})],
+            'e2': [dict(seq=9, createdAt=1_766_000_000_000, type='message', payload={})],
+        }
+        wd_dir = os.path.join(self.tmp.name, 'wd-state')
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] == ['thread', 'list']:
+                return threads
+            raise AssertionError(f'unexpected bb_json: {args}')
+
+        def fake_fetch(tid, after_seq):
+            return [ev for ev in events.get(tid, []) if ev['seq'] > after_seq]
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            saved_all = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(set(saved_all.keys()), {'e1', 'e2'})
+            self.assertEqual(saved_all['e2']['seq'], 9)
+
+            # Priority-only run must keep e2's cursor intact while updating e1.
+            events['e1'].append(dict(seq=6, createdAt=1_766_000_060_000, type='message', payload={}))
+            WD.run(include_all=False, now=1_766_000_060_000, write=True, policy=policy)
+            saved_prio = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(saved_prio['e1']['seq'], 6)
+            self.assertIn('e2', saved_prio)
+            self.assertEqual(saved_prio['e2']['seq'], 9)
+
+            # Concurrent priority + --all runs must never fail with FileNotFoundError on state.json.tmp
+            # or leave invalid JSON in state.json / latest.json.
+            def worker(i):
+                return WD.run(include_all=(i % 2 == 0), now=1_766_000_120_000 + i, write=True, policy=policy)
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(worker, range(12)))
+            self.assertEqual(len(results), 12)
+            with open(os.path.join(wd_dir, 'state.json')) as fh:
+                final_state = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                final_latest = json.load(fh)
+            self.assertEqual(final_state['e1']['seq'], 6)
+            self.assertEqual(final_state['e2']['seq'], 9)
+            self.assertIn('examined', final_latest)
+
+    def test_watchdog_stale_priority_scan_never_prunes_newer_all_cursors(self):
+        # P2-6: Deterministic barrier test:
+        # Older priority scan sees only e1, pauses; newer --all scan sees e1+e2 and saves
+        # {"e1": 9, "e2": 9}; older priority resumes and saves -> state.json MUST preserve BOTH!
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        old_threads = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+        ]
+        new_threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        finished_threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-stale-prune')
+        prio_saw_roster = threading.Event()
+        all_saved = threading.Event()
+        list_calls = {'n': 0}
+        list_lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with list_lock:
+                list_calls['n'] += 1
+                call_num = list_calls['n']
+            if call_num == 1:
+                return old_threads
+            if call_num == 2:
+                return new_threads
+            return finished_threads
+
+        def fake_fetch(tid, after_seq):
+            if tid == 'e1' and not all_saved.is_set() and not prio_saw_roster.is_set():
+                # Older priority scan pauses here until newer --all scan finishes saving.
+                prio_saw_roster.set()
+                assert all_saved.wait(timeout=5.0), 'timed out waiting for newer --all scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if tid in ('e1', 'e2'):
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            return []
+
+        def run_older_priority():
+            try:
+                WD.run(include_all=False, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            t_prio = threading.Thread(target=run_older_priority)
+            t_prio.start()
+            self.assertTrue(prio_saw_roster.wait(timeout=5.0))
+
+            # Newer --all scan runs while older priority scan is paused mid-flight.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            after_all = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in after_all.items()}, {'e1': 9, 'e2': 9})
+
+            # Release older priority scan to finish saving with its stale roster.
+            all_saved.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(errors, [])
+
+            after_stale_prio = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in after_stale_prio.items()},
+                {'e1': 9, 'e2': 9},
+                'older priority scan with stale roster must never prune newer --all cursors',
+            )
+
+            # A subsequent fresh --all scan started AFTER e2 finishes MUST still prune e2 cleanly.
+            WD.run(include_all=True, now=1_766_000_120_000, write=True, policy=policy)
+            after_fresh = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in after_fresh.items()}, {'e1': 9})
+
+    def test_watchdog_retained_cursor_on_read_error_not_deleted_by_stale_scan(self):
+        # R3 P2(a): e2 is active in newer --all scan, hits temporary event-log read error,
+        # and is retained at seq=9. Older priority scan (with stale roster missing e2) resumes
+        # and saves -> state.json MUST preserve BOTH e1:9 and e2:9!
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        stale_prio_threads = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-retained-read-err')
+        prio_paused = threading.Event()
+        all_done = threading.Event()
+        phase = {'step': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                phase['step'] += 1
+                step = phase['step']
+            if step == 1:
+                return both_threads  # seed initial cursors
+            if step == 2:
+                return stale_prio_threads  # older priority scan misses e2
+            return both_threads  # newer --all scan sees both active
+
+        def fake_fetch(tid, after_seq):
+            with lock:
+                step = phase['step']
+            if step == 1:
+                if tid == 'e1':
+                    return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+                if tid == 'e2':
+                    return [dict(seq=9, createdAt=1_766_000_000_000, type='message', payload={})]
+            if tid == 'e1' and not prio_paused.is_set():
+                # Older priority scan pauses here until newer --all finishes.
+                prio_paused.set()
+                assert all_done.wait(timeout=5.0), 'timed out waiting for newer --all scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if tid == 'e1':
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            if tid == 'e2':
+                raise RuntimeError('temporary event log read error')
+            return []
+
+        def run_older_priority():
+            try:
+                WD.run(include_all=False, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            # Seed state.json with e1:5 and e2:9.
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+            seeded = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in seeded.items()}, {'e1': 5, 'e2': 9})
+
+            t_prio = threading.Thread(target=run_older_priority)
+            t_prio.start()
+            self.assertTrue(prio_paused.wait(timeout=5.0))
+
+            # Newer --all scan advances e1 to 9, hits temporary read failure on active e2 (retains e2:9).
+            res_all = WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            self.assertEqual(res_all['flagged'], 1)
+            self.assertEqual(res_all['threads'][0]['thread'], 'e2')
+            self.assertEqual(res_all['threads'][0]['flags'][0]['kind'], 'unreadable')
+
+            # Older priority scan resumes with stale roster missing e2.
+            all_done.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(errors, [])
+
+            final_state = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in final_state.items()},
+                {'e1': 9, 'e2': 9},
+                'older stale scan must never delete a cursor retained on read failure by a newer scan',
+            )
+
+    def test_watchdog_stale_scan_never_resurrects_pruned_cursor(self):
+        # R3 P2(b): Newer --all scan prunes dead e2; older scan that already fetched e2:5
+        # resumes -> e2 MUST stay pruned (not resurrected). A later fresh scan seeing e2
+        # re-activated MUST track e2 normally.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-no-resurrect')
+        older_paused = threading.Event()
+        pruned_done = threading.Event()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                n = calls['list']
+            if n in (1, 2):
+                return both_active  # seed (1) + older --all scan (2)
+            if n == 3:
+                return e2_idle  # newer --all scan sees e2 idle and prunes it
+            return both_active  # fresh scan after e2 re-activates (4)
+
+        def fake_fetch(tid, after_seq):
+            with lock:
+                n = calls['list']
+            if n == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if n == 2:
+                if tid == 'e2':
+                    # Older scan finishes reading e2:5, then pauses before writing state.
+                    older_paused.set()
+                    assert pruned_done.wait(timeout=5.0), 'timed out waiting for newer --all prune'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if n == 3:
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            # Fresh scan after e2 re-activates
+            if tid == 'e2':
+                return [dict(seq=12, createdAt=1_766_000_120_000, type='message', payload={})]
+            return [dict(seq=9, createdAt=1_766_000_120_000, type='message', payload={})]
+
+        def run_older_all():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            # 1. Seed both active cursors at seq=1.
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+
+            # 2. Start older --all scan seeing e1+e2 active, pause after fetching e2:5.
+            t_old = threading.Thread(target=run_older_all)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            # 3. Newer --all scan sees e2 idle and prunes e2.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            after_prune = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in after_prune.items()}, {'e1': 9})
+
+            # Release older --all scan -> MUST NOT resurrect e2:5!
+            pruned_done.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+            after_stale_resume = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in after_stale_resume.items()},
+                {'e1': 9},
+                'stale scan must never resurrect a cursor pruned by a newer --all scan',
+            )
+
+            # 4. Fresh scan started after pruning when e2 genuinely re-activates MUST track e2 again.
+            WD.run(include_all=True, now=1_766_000_120_000, write=True, policy=policy)
+            after_reactivate = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in after_reactivate.items()}, {'e1': 9, 'e2': 12})
+
+    def test_watchdog_sanitizes_malformed_legacy_gen_values(self):
+        # R3 P2(c): Malformed boolean / string / negative / out-of-range _gen values in legacy
+        # state.json must be sanitized so dead cursors are pruned and generation never inflates.
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        threads = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e_live', 'Exec live', 'c1'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-malformed-gen')
+        os.makedirs(wd_dir, exist_ok=True)
+        base_entry = WD.new_tstate()
+        legacy_state = {
+            'e_bool': dict(base_entry, seq=4, _gen=True),
+            'e_huge': dict(base_entry, seq=4, _gen=999999),
+            'e_neg': dict(base_entry, seq=4, _gen=-5),
+            'e_str': dict(base_entry, seq=4, _gen='42'),
+            'e_live': dict(base_entry, seq=4, _gen=True),
+        }
+        with open(os.path.join(wd_dir, 'state.json'), 'w') as fh:
+            json.dump(legacy_state, fh)
+        with open(os.path.join(wd_dir, 'watchdog.gen'), 'w') as fh:
+            fh.write('0')
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', return_value=threads), \
+             patch.object(WD, 'fetch_events', return_value=[dict(seq=7, createdAt=1_766_000_000_000, type='message', payload={})]):
+            WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+
+        cleaned = WD.load_state(os.path.join(wd_dir, 'state.json'))
+        self.assertEqual(set(cleaned.keys()), {'e_live'})
+        self.assertEqual(cleaned['e_live']['seq'], 7)
+        self.assertIs(type(cleaned['e_live']['_gen']), int)
+        self.assertEqual(cleaned['e_live']['_gen'], 1)
+        with open(os.path.join(wd_dir, 'watchdog.meta.json')) as fh:
+            meta = json.load(fh)
+        self.assertEqual(meta['gen'], 1)
+
+    def test_watchdog_stale_scan_never_overwrites_newer_latest_report(self):
+        # R3 P3: Deterministic barrier probe where newer --all writes generated_ms=1766000060000
+        # and older priority (generated_ms=1766000000000) resumes -> latest.json and latest.txt
+        # MUST keep 1766000060000 (scope=all)!
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-latest-freshness')
+        prio_paused = threading.Event()
+        all_done = threading.Event()
+        errors = []
+
+        def fake_fetch(tid, after_seq):
+            if tid == 'e1' and not prio_paused.is_set():
+                prio_paused.set()
+                assert all_done.wait(timeout=5.0), 'timed out waiting for newer --all scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+
+        def run_older_priority():
+            try:
+                WD.run(include_all=False, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', return_value=threads), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            t_prio = threading.Thread(target=run_older_priority)
+            t_prio.start()
+            self.assertTrue(prio_paused.wait(timeout=5.0))
+
+            newer = WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            all_done.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(errors, [])
+
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                latest_json = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.txt')) as fh:
+                latest_txt = fh.read()
+            self.assertEqual(latest_json['generated_ms'], 1_766_000_060_000)
+            self.assertEqual(latest_json['scope'], 'all')
+            self.assertEqual(latest_txt, WD.render(newer))
+            self.assertIn('scope=all', latest_txt)
+
+            # A genuinely newer scan (1766000120000) MUST still update latest.json and latest.txt.
+            newest = WD.run(include_all=False, now=1_766_000_120_000, write=True, policy=policy)
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                updated_json = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.txt')) as fh:
+                updated_txt = fh.read()
+            self.assertEqual(updated_json['generated_ms'], 1_766_000_120_000)
+            self.assertEqual(updated_json['scope'], 'priority')
+            self.assertEqual(updated_txt, WD.render(newest))
+
+    def test_watchdog_deleted_meta_fails_closed_for_stale_scan_and_recovers(self):
+        # R4 P2-2a: If watchdog.meta.json is deleted after a newer --all scan prunes e2
+        # (and before an older scan resumes), the older scan MUST fail closed and keep
+        # state.json at {"e1": 9} (never resurrecting e2:5), and a subsequent fresh scan
+        # must recover cleanly into a new epoch.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-meta-deleted')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        older_paused = threading.Event()
+        release_older = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step in (1, 2):
+                return both_active
+            return e2_idle
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert release_older.wait(timeout=5.0), 'timed out waiting to release older scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if step == 3:
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            return [dict(seq=12, createdAt=1_766_000_120_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            # Newer --all scan advances e1 to 9 and prunes idle e2.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+            # Delete watchdog.meta.json before the older scan resumes.
+            os.unlink(meta_path)
+            release_older.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+            after_stale = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in after_stale.items()},
+                {'e1': 9},
+                'deleting watchdog.meta.json must never let an older scan resurrect pruned e2:5',
+            )
+
+            # Subsequent fresh scan recovers cleanly and tracks new progress.
+            WD.run(include_all=True, now=1_766_000_120_000, write=True, policy=policy)
+            after_fresh = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in after_fresh.items()}, {'e1': 12})
+            with open(meta_path) as fh:
+                recovered_meta = json.load(fh)
+            self.assertEqual(recovered_meta['gen'], 1)
+
+    def test_watchdog_corrupt_meta_fails_closed_for_stale_scan_and_recovers(self):
+        # R4 P2-2b: If watchdog.meta.json is truncated to '{' after a newer --all scan prunes e2
+        # (and before an older scan resumes), the older scan MUST fail closed leaving state.json
+        # at {"e1": 9} (never resurrecting e2:5), and a subsequent fresh scan recovers cleanly.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-meta-corrupt')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        older_paused = threading.Event()
+        release_older = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step in (1, 2):
+                return both_active
+            return e2_idle
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert release_older.wait(timeout=5.0), 'timed out waiting to release older scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if step == 3:
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            return [dict(seq=12, createdAt=1_766_000_120_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            # Newer --all scan advances e1 to 9 and prunes idle e2.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+            # Truncate watchdog.meta.json to malformed JSON '{' before the older scan resumes.
+            with open(meta_path, 'w') as fh:
+                fh.write('{')
+            release_older.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+            after_stale = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in after_stale.items()},
+                {'e1': 9},
+                'corrupt watchdog.meta.json must never let an older scan resurrect pruned e2:5',
+            )
+
+            # Subsequent fresh scan recovers cleanly and replaces the corrupt metadata file.
+            WD.run(include_all=True, now=1_766_000_120_000, write=True, policy=policy)
+            after_fresh = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual({k: v['seq'] for k, v in after_fresh.items()}, {'e1': 12})
+            with open(meta_path) as fh:
+                recovered_meta = json.load(fh)
+            self.assertEqual(recovered_meta['gen'], 1)
+
+    def test_watchdog_epoch_reset_before_stale_resume_still_fences_older_scan(self):
+        # R4 P2-2c: Even when watchdog.meta.json is deleted AND a fresh scan already recovers
+        # to gen=1 (matching the older scan's snapshot_gen=1) before the older scan resumes,
+        # epoch_id continuity MUST still reject the stale scan's commit.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-epoch-reset')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        older_paused = threading.Event()
+        release_older = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step in (1, 2):
+                return both_active
+            return e2_idle
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert release_older.wait(timeout=5.0), 'timed out waiting to release older scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if step == 3:
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            return [dict(seq=11, createdAt=1_766_000_120_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            os.unlink(meta_path)
+
+            # Fresh recovery scan creates a new epoch and commits gen=1 (same gen as older scan!).
+            WD.run(include_all=True, now=1_766_000_120_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 11})
+
+            release_older.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+            final_state = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in final_state.items()},
+                {'e1': 11},
+                'older scan from a prior epoch must never resurrect e2:5 after epoch reset',
+            )
+
+    def test_watchdog_stale_scan_never_persists_previously_untracked_omitted_cursor(self):
+        # R4 P2-3a: e2 was NEVER in state.json before the older scan ran; older scan sees e2:5
+        # and pauses, newer --all scan sees only e1:9 (e2 omitted/idle), older scan resumes ->
+        # e2:5 MUST NOT be persisted into state.json!
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        e1_only = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+        ]
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-untracked-omit')
+        older_paused = threading.Event()
+        newer_done = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step == 2:
+                return both_active  # older scan sees previously untracked e2
+            return e1_only  # seed (1) and newer --all (3) do not have e2 live
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert newer_done.wait(timeout=5.0), 'timed out waiting for newer --all scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            # 1. Seed state.json with ONLY e1 (e2 has never been tracked).
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 1})
+
+            # 2. Older --all scan sees previously untracked e2:5 and pauses.
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            # 3. Newer --all scan omits e2 and advances e1 to 9.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+            newer_done.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+            final_state = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in final_state.items()},
+                {'e1': 9},
+                'older scan must never persist a previously untracked executor omitted by a newer --all scan',
+            )
+
+    def test_watchdog_stale_scan_never_resurrects_cursor_after_over_1024_prunes(self):
+        # R4 P2-3b: Newer --all scan prunes 1,025 cursors including e2 (exceeding R3's 1,024
+        # tombstone cap) before older scan resumes -> e2:5 MUST NOT be resurrected!
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        extra_ids = [f'p{i:04d}' for i in range(1024)]
+        seed_threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ] + [dict(thread(pid, f'Exec {pid}', 'c2'), status='active') for pid in extra_ids]
+        older_threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e1_only = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-1025-prunes')
+        older_paused = threading.Event()
+        pruned_done = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step == 1:
+                return seed_threads  # 1,026 active cursors (e1 + e2 + 1,024 p-threads)
+            if tl.step == 2:
+                return older_threads  # older scan sees e1 + e2 active
+            return e1_only  # newer --all prunes all 1,025 cursors (e2 + p0000..p1023)
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert pruned_done.wait(timeout=5.0), 'timed out waiting for 1,025-cursor prune'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+            self.assertEqual(len(WD.load_state(os.path.join(wd_dir, 'state.json'))), 1026)
+
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            # Newer --all scan prunes 1,025 cursors including e2.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+            pruned_done.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+            final_state = WD.load_state(os.path.join(wd_dir, 'state.json'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in final_state.items()},
+                {'e1': 9},
+                'pruning 1,025 cursors must never evict prune protection and let older scan resurrect e2:5',
+            )
+            # Metadata stays O(1) without any tombstone table.
+            meta_bytes = os.path.getsize(os.path.join(wd_dir, 'watchdog.meta.json'))
+            self.assertLess(meta_bytes, 512)
+
+    def test_watchdog_failed_fresh_read_on_reactivated_cursor_never_allows_stale_resurrection(self):
+        # R4 P2-3c: After newer --all prunes e2, a fresh scan sees reactivated e2 but FAILS
+        # reading e2's event log -> older scan resuming with e2:5 MUST STILL NOT resurrect e2:5!
+        # A subsequent fresh scan whose read of e2 SUCCEEDS must track e2 cleanly.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-failed-fresh-read')
+        older_paused = threading.Event()
+        release_older = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step == 3:
+                return e2_idle  # newer --all prunes e2
+            return both_active  # seed (1), older (2), fresh-failed-read (4), fresh-ok-read (5)
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert release_older.wait(timeout=5.0), 'timed out waiting to release older scan'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if step == 3:
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            if step == 4:
+                if tid == 'e2':
+                    raise RuntimeError('transient read failure on reactivated e2')
+                return [dict(seq=9, createdAt=1_766_000_090_000, type='message', payload={})]
+            if tid == 'e2':
+                return [dict(seq=12, createdAt=1_766_000_120_000, type='message', payload={})]
+            return [dict(seq=9, createdAt=1_766_000_120_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                WD.run(include_all=True, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            # 1. Seed e1:1, e2:1.
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+
+            # 2. Older --all pauses with e2:5.
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            # 3. Newer --all prunes e2.
+            WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+            # 4. Fresh --all sees reactivated e2, but reading e2 fails (unreadable).
+            res_failed = WD.run(include_all=True, now=1_766_000_090_000, write=True, policy=policy)
+            self.assertEqual(res_failed['flagged'], 1)
+            self.assertEqual(res_failed['threads'][0]['thread'], 'e2')
+            self.assertEqual(res_failed['threads'][0]['flags'][0]['kind'], 'unreadable')
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+            # Release older scan -> MUST STILL NOT resurrect stale e2:5!
+            release_older.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()},
+                {'e1': 9},
+                'failed fresh read on reactivated e2 must never let older scan resurrect stale e2:5',
+            )
+
+            # 5. Subsequent fresh --all with successful read DOES track e2 cleanly.
+            WD.run(include_all=True, now=1_766_000_120_000, write=True, policy=policy)
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()},
+                {'e1': 9, 'e2': 12},
+            )
+
+    def test_watchdog_meta_save_failure_never_allows_stale_report_rollback(self):
+        # R4 P3-1: After an initial scan establishes watchdog.meta.json, a newer --all scan
+        # writes latest.{json,txt} at 1766000060000 and then fails inside _save_meta().
+        # When an older priority scan (1766000000000) resumes, BOTH latest.json and latest.txt
+        # MUST still preserve 1766000060000 (scope=all)!
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-meta-save-fail-report')
+        prio_paused = threading.Event()
+        newer_failed = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            return threads
+
+        def fake_fetch(tid, after_seq):
+            step = tl.step
+            if step == 1:
+                return [dict(seq=1, createdAt=1_765_999_940_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e1':
+                    prio_paused.set()
+                    assert newer_failed.wait(timeout=5.0), 'timed out waiting for newer --all failure'
+                return [dict(seq=5, createdAt=1_766_000_000_000, type='message', payload={})]
+            if step == 3:
+                return [dict(seq=9, createdAt=1_766_000_060_000, type='message', payload={})]
+            return [dict(seq=12, createdAt=1_766_000_120_000, type='message', payload={})]
+
+        def run_older_priority():
+            try:
+                WD.run(include_all=False, now=1_766_000_000_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            # 1. Seed initial state + watchdog.meta.json with last_report_ms=1765999940000.
+            WD.run(include_all=True, now=1_765_999_940_000, write=True, policy=policy)
+
+            # 2. Start older priority scan (1766000000000) and pause before commit.
+            t_prio = threading.Thread(target=run_older_priority)
+            t_prio.start()
+            self.assertTrue(prio_paused.wait(timeout=5.0))
+
+            # 3. Newer --all scan (1766000060000) commits state meta, publishes latest.{json,txt},
+            #    then hits _save_meta() failure on the post-report metadata update.
+            real_save_meta = WD._save_meta
+
+            def fail_report_meta(d, meta):
+                if meta.get('last_report_ms') == 1_766_000_060_000:
+                    raise OSError('injected _save_meta failure')
+                return real_save_meta(d, meta)
+
+            with patch.object(WD, '_save_meta', side_effect=fail_report_meta):
+                with self.assertRaises(OSError):
+                    WD.run(include_all=True, now=1_766_000_060_000, write=True, policy=policy)
+
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                published_json = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.txt')) as fh:
+                published_txt = fh.read()
+            self.assertEqual(published_json['generated_ms'], 1_766_000_060_000)
+            self.assertEqual(published_json['scope'], 'all')
+            self.assertIn('scope=all', published_txt)
+
+            # 4. Release older priority scan -> MUST NOT roll back latest.json or latest.txt!
+            newer_failed.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(errors, [])
+
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                after_json = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.txt')) as fh:
+                after_txt = fh.read()
+            self.assertEqual(
+                after_json['generated_ms'],
+                1_766_000_060_000,
+                'older scan must never roll back latest.json after a failed _save_meta()',
+            )
+            self.assertEqual(after_json['scope'], 'all')
+            self.assertEqual(after_txt, published_txt)
+            self.assertIn('scope=all', after_txt)
+
+            # 5. A genuinely newer scan (1766000120000) updates both reports cleanly.
+            newest = WD.run(include_all=False, now=1_766_000_120_000, write=True, policy=policy)
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                updated_json = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.txt')) as fh:
+                updated_txt = fh.read()
+            self.assertEqual(updated_json['generated_ms'], 1_766_000_120_000)
+            self.assertEqual(updated_json['scope'], 'priority')
+            self.assertEqual(updated_txt, WD.render(newest))
+
+    def test_watchdog_full_scan_merges_and_commits_after_overlapping_priority_commit(self):
+        # R5 P2: A full (--all) scan overlapping a priority scan in the same epoch must merge
+        # monotonically and commit rather than silently dropping all updates; it must also avoid
+        # regressing newer priority cursors, preserve freshly spawned priority cursors, and
+        # still prune dead non-priority cursors untouched by priority.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        with_e3_active = both_active + [
+            dict(thread('e3', 'Exec prio new', 'c1'), status='active'),
+        ]
+        only_e1_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+            dict(thread('e3', 'Exec prio new', 'c1'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-r5-full-merge')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        state_path = os.path.join(wd_dir, 'state.json')
+        tl = threading.local()
+        phase = {'mode': 'seed'}
+        full_paused = threading.Event()
+        release_full = threading.Event()
+        errors = []
+        results = {}
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            mode = getattr(tl, 'role', phase['mode'])
+            if mode in ('seed', 'phaseA_full', 'phaseA_prio', 'phaseB_full'):
+                return both_active
+            if mode == 'phaseB_prio':
+                return with_e3_active
+            return only_e1_active
+
+        def fake_fetch(tid, after_seq):
+            role = getattr(tl, 'role', phase['mode'])
+            if role == 'seed':
+                return [dict(seq=5, createdAt=10_000, type='message', payload={})]
+            if role == 'phaseA_full':
+                if tid == 'e1':
+                    full_paused.set()
+                    assert release_full.wait(timeout=5.0), 'timed out waiting for phaseA priority'
+                    return [dict(seq=10, createdAt=25_000, type='message', payload={})]
+                if tid == 'e2':
+                    return [dict(seq=15, createdAt=25_000, type='message', payload={})]
+            if role == 'phaseA_prio':
+                if tid == 'e1':
+                    return [dict(seq=9, createdAt=20_000, type='message', payload={})]
+            if role == 'phaseB_full':
+                if tid == 'e1':
+                    full_paused.set()
+                    assert release_full.wait(timeout=5.0), 'timed out waiting for phaseB priority'
+                    return [dict(seq=10, createdAt=30_000, type='message', payload={})]
+                if tid == 'e2':
+                    return [dict(seq=18, createdAt=30_000, type='message', payload={})]
+            if role == 'phaseB_prio':
+                if tid == 'e1':
+                    return [dict(seq=12, createdAt=35_000, type='message', payload={})]
+                if tid == 'e3':
+                    return [dict(seq=4, createdAt=35_000, type='message', payload={})]
+            if role == 'phaseC_full':
+                if tid == 'e1':
+                    full_paused.set()
+                    assert release_full.wait(timeout=5.0), 'timed out waiting for phaseC priority'
+                    return [dict(seq=15, createdAt=45_000, type='message', payload={})]
+            if role == 'phaseC_prio':
+                if tid == 'e1':
+                    return [dict(seq=14, createdAt=40_000, type='message', payload={})]
+            return []
+
+        def run_full_worker(role_name, now_val):
+            try:
+                tl.role = role_name
+                results[role_name] = WD.run(include_all=True, now=now_val, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            # Seed gen=1, last_all_commit_gen=1: {e1: 5, e2: 5}
+            tl.role = 'seed'
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 5, 'e2': 5})
+
+            # Phase A (Codex repro): priority commits {e1: 9} at gen=2; overlapping --all
+            # completes with {e1: 10, e2: 15} -> MUST commit {e1: 10, e2: 15}, advance
+            # last_all_commit_gen=3, and publish latest.{json,txt}.
+            t_full = threading.Thread(target=run_full_worker, args=('phaseA_full', 25_000))
+            t_full.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            tl.role = 'phaseA_prio'
+            WD.run(include_all=False, now=20_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 9, 'e2': 5})
+
+            release_full.set()
+            t_full.join(timeout=5.0)
+            self.assertFalse(t_full.is_alive())
+            self.assertEqual(errors, [])
+            self.assertFalse(results['phaseA_full'].get('write_skipped'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(state_path).items()},
+                {'e1': 10, 'e2': 15},
+                'overlapping --all scan must merge and commit after priority commit',
+            )
+            with open(meta_path) as fh:
+                meta_a = json.load(fh)
+            self.assertEqual(meta_a['gen'], 3)
+            self.assertEqual(meta_a['last_all_commit_gen'], 3)
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                latest_a = json.load(fh)
+            with open(os.path.join(wd_dir, 'latest.txt')) as fh:
+                latest_txt_a = fh.read()
+            self.assertEqual(latest_a['generated_ms'], 25_000)
+            self.assertEqual(latest_a['scope'], 'all')
+            self.assertEqual(latest_txt_a, WD.render(results['phaseA_full']))
+
+            # Phase B: priority is ahead on e1 ({e1: 12, e3: 4}, now=35_000) vs --all
+            # ({e1: 10, e2: 18}, now=30_000) -> merges to {e1: 12, e2: 18, e3: 4} without
+            # regressing e1, dropping e3, or rolling back latest.json.
+            full_paused.clear()
+            release_full.clear()
+            t_full_b = threading.Thread(target=run_full_worker, args=('phaseB_full', 30_000))
+            t_full_b.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            tl.role = 'phaseB_prio'
+            WD.run(include_all=False, now=35_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 12, 'e2': 15, 'e3': 4})
+
+            release_full.set()
+            t_full_b.join(timeout=5.0)
+            self.assertFalse(t_full_b.is_alive())
+            self.assertEqual(errors, [])
+            self.assertFalse(results['phaseB_full'].get('write_skipped'))
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(state_path).items()},
+                {'e1': 12, 'e2': 18, 'e3': 4},
+                '--all merge must preserve newer priority progress on e1 and newly spawned e3 while advancing e2',
+            )
+            with open(meta_path) as fh:
+                meta_b = json.load(fh)
+            self.assertEqual(meta_b['gen'], 5)
+            self.assertEqual(meta_b['last_all_commit_gen'], 5)
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                latest_b = json.load(fh)
+            self.assertEqual(latest_b['generated_ms'], 35_000)
+            self.assertEqual(latest_b['scope'], 'priority')
+
+            # Phase C: e2 and e3 go idle; priority commits e1:14, overlapping --all sees only
+            # e1:15 -> prunes untouched idle e2 and e3 cleanly and advances last_all_commit_gen.
+            full_paused.clear()
+            release_full.clear()
+            t_full_c = threading.Thread(target=run_full_worker, args=('phaseC_full', 45_000))
+            t_full_c.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            tl.role = 'phaseC_prio'
+            WD.run(include_all=False, now=40_000, write=True, policy=policy)
+
+            release_full.set()
+            t_full_c.join(timeout=5.0)
+            self.assertFalse(t_full_c.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(state_path).items()},
+                {'e1': 15},
+                '--all must still prune dead cursors untouched by an overlapping priority scan',
+            )
+            with open(meta_path) as fh:
+                meta_c = json.load(fh)
+            self.assertEqual(meta_c['gen'], 7)
+            self.assertEqual(meta_c['last_all_commit_gen'], 7)
+            with open(os.path.join(wd_dir, 'latest.json')) as fh:
+                latest_c = json.load(fh)
+            self.assertEqual(latest_c['generated_ms'], 45_000)
+            self.assertEqual(latest_c['scope'], 'all')
+
+    def test_watchdog_full_scan_never_starves_across_12_overlapping_priority_commits(self):
+        # R5 P2: Neither 12 consecutive overlapping priority/--all rounds nor 12 priority commits
+        # during a single in-flight --all scan may starve --all or stall last_all_commit_gen / e2.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-r5-no-starve')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        state_path = os.path.join(wd_dir, 'state.json')
+        tl = threading.local()
+        full_paused = threading.Event()
+        release_full = threading.Event()
+        errors = []
+        full_results = {}
+
+        def fake_fetch(tid, after_seq):
+            role = tl.role
+            if role == 'seed':
+                return [dict(seq=5, createdAt=10_000, type='message', payload={})]
+            if role == 'round_prio':
+                k = tl.k
+                return [dict(seq=5 + k * 2 - 1, createdAt=10_000 + k * 1000, type='message', payload={})]
+            if role == 'round_full':
+                k = tl.k
+                if tid == 'e1':
+                    full_paused.set()
+                    assert release_full.wait(timeout=5.0), f'timed out waiting in round {k}'
+                    return [dict(seq=5 + k * 2, createdAt=10_000 + k * 1000 + 500, type='message', payload={})]
+                if tid == 'e2':
+                    return [dict(seq=5 + k * 10, createdAt=10_000 + k * 1000 + 500, type='message', payload={})]
+            if role == 'burst_full':
+                if tid == 'e1':
+                    full_paused.set()
+                    assert release_full.wait(timeout=5.0), 'timed out waiting for 12-priority burst'
+                    return [dict(seq=150, createdAt=50_000, type='message', payload={})]
+                if tid == 'e2':
+                    return [dict(seq=250, createdAt=50_000, type='message', payload={})]
+            if role == 'burst_prio':
+                k = tl.k
+                return [dict(seq=100 + k * 8, createdAt=30_000 + k * 1000, type='message', payload={})]
+            return []
+
+        def run_round_full(k):
+            try:
+                tl.role = 'round_full'
+                tl.k = k
+                full_results[k] = WD.run(include_all=True, now=10_000 + k * 1000 + 500, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_burst_full():
+            try:
+                tl.role = 'burst_full'
+                full_results['burst'] = WD.run(include_all=True, now=50_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', return_value=both_active), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+            tl.role = 'seed'
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+
+            # Pattern 1: 12 consecutive overlapping priority + --all rounds.
+            for k in range(1, 13):
+                full_paused.clear()
+                release_full.clear()
+                t_full = threading.Thread(target=run_round_full, args=(k,))
+                t_full.start()
+                self.assertTrue(full_paused.wait(timeout=5.0))
+
+                tl.role = 'round_prio'
+                tl.k = k
+                WD.run(include_all=False, now=10_000 + k * 1000, write=True, policy=policy)
+
+                release_full.set()
+                t_full.join(timeout=5.0)
+                self.assertFalse(t_full.is_alive())
+                self.assertEqual(errors, [])
+                self.assertFalse(full_results[k].get('write_skipped'))
+
+                cur_state = WD.load_state(state_path)
+                self.assertEqual(cur_state['e1']['seq'], 5 + k * 2)
+                self.assertEqual(cur_state['e2']['seq'], 5 + k * 10)
+                with open(meta_path) as fh:
+                    cur_meta = json.load(fh)
+                self.assertEqual(cur_meta['gen'], 1 + k * 2)
+                self.assertEqual(cur_meta['last_all_commit_gen'], 1 + k * 2)
+
+            # Pattern 2: 12 priority commits while ONE single --all scan stays in flight.
+            full_paused.clear()
+            release_full.clear()
+            t_burst = threading.Thread(target=run_burst_full)
+            t_burst.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            for k in range(1, 13):
+                tl.role = 'burst_prio'
+                tl.k = k
+                WD.run(include_all=False, now=30_000 + k * 1000, write=True, policy=policy)
+
+            release_full.set()
+            t_burst.join(timeout=5.0)
+            self.assertFalse(t_burst.is_alive())
+            self.assertEqual(errors, [])
+            self.assertFalse(full_results['burst'].get('write_skipped'))
+
+            final_state = WD.load_state(state_path)
+            self.assertEqual(
+                {k: v['seq'] for k, v in final_state.items()},
+                {'e1': 196, 'e2': 250},
+                'single --all scan overlapped by 12 priority commits must merge and advance e2 without regressing e1',
+            )
+            with open(meta_path) as fh:
+                final_meta = json.load(fh)
+            self.assertEqual(final_meta['gen'], 38)
+            self.assertEqual(final_meta['last_all_commit_gen'], 38)
+
+    def test_watchdog_stale_all_conflict_emits_explicit_indicator(self):
+        # R5 P2: When a scan fails closed because a newer --all scan committed since it started,
+        # run() must report explicit conflict metadata and emit a stderr diagnostic notice rather
+        # than silently claiming an uncontended write.
+        import io
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-r5-conflict-indicator')
+        older_paused = threading.Event()
+        release_older = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+        older_out = {}
+
+        def fake_bb_json(args, extra=()):
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            return both_active if tl.step in (1, 2) else e2_idle
+
+        def fake_fetch(tid, after_seq):
+            if tl.step == 1:
+                return [dict(seq=1, createdAt=10_000, type='message', payload={})]
+            if tl.step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert release_older.wait(timeout=5.0)
+                return [dict(seq=5, createdAt=20_000, type='message', payload={})]
+            return [dict(seq=9, createdAt=30_000, type='message', payload={})]
+
+        def run_older():
+            try:
+                older_out['res'] = WD.run(include_all=True, now=20_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        err_buf = io.StringIO()
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch), \
+             patch('sys.stderr', err_buf):
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+            t_old = threading.Thread(target=run_older)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            WD.run(include_all=True, now=30_000, write=True, policy=policy)
+            release_older.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+
+        res = older_out['res']
+        self.assertTrue(res.get('write_skipped'))
+        self.assertEqual(res.get('write_skip_reason'), 'superseded_by_all_scan')
+        self.assertIn('superseded_by_all_scan', err_buf.getvalue())
+        self.assertIn('write skipped', WD.render(res))
+        self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_dir, 'state.json')).items()}, {'e1': 9})
+
+    def test_watchdog_unreadable_or_corrupt_latest_report_blocks_rollback(self):
+        # R5 P3-2: Unreadable (chmod 000), truncated, or schema-invalid (non-int/bool generated_ms)
+        # latest.json must fail closed and refuse to overwrite latest.json / latest.txt both
+        # after a _save_meta() failure AND when latest.json is corrupted independently.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        threads = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+
+        variants = ('chmod_000', 'truncated', 'string_generated_ms', 'bool_generated_ms')
+        for variant in variants:
+            with self.subTest(variant=variant):
+                # (a) Exact Codex repro: 10,000 ms seed, paused 20,000 ms priority, 30,000 ms full
+                # with injected _save_meta() failure, then corrupt latest.json before resuming 20,000 ms.
+                wd_dir = os.path.join(self.tmp.name, f'wd-r5-bad-latest-race-{variant}')
+                latest_json_path = os.path.join(wd_dir, 'latest.json')
+                latest_txt_path = os.path.join(wd_dir, 'latest.txt')
+                prio_paused = threading.Event()
+                release_prio = threading.Event()
+                tl = threading.local()
+                calls = {'list': 0}
+                lock = threading.Lock()
+                errors = []
+                prio_out = {}
+
+                def fake_bb_json(args, extra=()):
+                    with lock:
+                        calls['list'] += 1
+                        tl.step = calls['list']
+                    return threads
+
+                def fake_fetch(tid, after_seq):
+                    if tl.step == 1:
+                        return [dict(seq=1, createdAt=10_000, type='message', payload={})]
+                    if tl.step == 2:
+                        if tid == 'e1':
+                            prio_paused.set()
+                            assert release_prio.wait(timeout=5.0)
+                        return [dict(seq=5, createdAt=20_000, type='message', payload={})]
+                    return [dict(seq=9, createdAt=30_000, type='message', payload={})]
+
+                def run_prio():
+                    try:
+                        prio_out['res'] = WD.run(include_all=False, now=20_000, write=True, policy=policy)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                try:
+                    with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+                         patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+                         patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+                        WD.run(include_all=True, now=10_000, write=True, policy=policy)
+
+                        t_prio = threading.Thread(target=run_prio)
+                        t_prio.start()
+                        self.assertTrue(prio_paused.wait(timeout=5.0))
+
+                        real_save_meta = WD._save_meta
+
+                        def fail_report_meta(d, meta):
+                            if meta.get('last_report_ms') == 30_000:
+                                raise OSError('injected _save_meta failure')
+                            return real_save_meta(d, meta)
+
+                        with patch.object(WD, '_save_meta', side_effect=fail_report_meta):
+                            with self.assertRaises(OSError):
+                                WD.run(include_all=True, now=30_000, write=True, policy=policy)
+
+                        with open(latest_json_path) as fh:
+                            self.assertEqual(json.load(fh)['generated_ms'], 30_000)
+                        with open(latest_txt_path) as fh:
+                            published_txt = fh.read()
+                        self.assertIn('scope=all', published_txt)
+
+                        if variant == 'chmod_000':
+                            with open(latest_json_path, 'rb') as fh:
+                                expected_raw = fh.read()
+                            os.chmod(latest_json_path, 0)
+                        elif variant == 'truncated':
+                            expected_raw = b'{'
+                            with open(latest_json_path, 'wb') as fh:
+                                fh.write(expected_raw)
+                        elif variant == 'string_generated_ms':
+                            expected_raw = json.dumps({'generated_ms': '30000', 'scope': 'all'}).encode()
+                            with open(latest_json_path, 'wb') as fh:
+                                fh.write(expected_raw)
+                        else:
+                            expected_raw = json.dumps({'generated_ms': True, 'scope': 'all'}).encode()
+                            with open(latest_json_path, 'wb') as fh:
+                                fh.write(expected_raw)
+
+                        release_prio.set()
+                        t_prio.join(timeout=5.0)
+                        self.assertFalse(t_prio.is_alive())
+                        self.assertEqual(errors, [])
+
+                        if variant == 'chmod_000':
+                            self.assertEqual(
+                                os.stat(latest_json_path).st_mode & 0o777,
+                                0,
+                                'chmod_000: latest.json was replaced/overwritten by older priority scan',
+                            )
+                            os.chmod(latest_json_path, 0o600)
+                        with open(latest_json_path, 'rb') as fh:
+                            self.assertEqual(fh.read(), expected_raw, f'{variant}: latest.json was overwritten')
+                        with open(latest_txt_path) as fh:
+                            self.assertEqual(fh.read(), published_txt, f'{variant}: latest.txt was rolled back')
+                        self.assertTrue(prio_out['res'].get('write_skipped'))
+                finally:
+                    if os.path.exists(latest_json_path):
+                        os.chmod(latest_json_path, 0o600)
+
+                # (b) Direct uncontended check (healthy meta/state, corrupted latest.json):
+                # _read_latest_report_ms must fail closed (not return None) and refuse to overwrite
+                # latest.json / latest.txt; restoring valid latest.json permits normal updates.
+                wd_direct = os.path.join(self.tmp.name, f'wd-r5-bad-latest-direct-{variant}')
+                dj_path = os.path.join(wd_direct, 'latest.json')
+                dt_path = os.path.join(wd_direct, 'latest.txt')
+                try:
+                    with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_direct}), \
+                         patch.object(WD, 'bb_json', return_value=threads), \
+                         patch.object(WD, 'fetch_events', return_value=[dict(seq=2, createdAt=10_000, type='message', payload={})]):
+                        WD.run(include_all=True, now=10_000, write=True, policy=policy)
+                        with open(dt_path) as fh:
+                            orig_txt = fh.read()
+                        if variant == 'chmod_000':
+                            with open(dj_path, 'rb') as fh:
+                                expected_raw = fh.read()
+                            os.chmod(dj_path, 0)
+                        elif variant == 'truncated':
+                            expected_raw = b'{"generated_ms":'
+                            with open(dj_path, 'wb') as fh:
+                                fh.write(expected_raw)
+                        elif variant == 'string_generated_ms':
+                            expected_raw = json.dumps({'generated_ms': '30000', 'scope': 'all'}).encode()
+                            with open(dj_path, 'wb') as fh:
+                                fh.write(expected_raw)
+                        else:
+                            expected_raw = json.dumps({'generated_ms': True, 'scope': 'all'}).encode()
+                            with open(dj_path, 'wb') as fh:
+                                fh.write(expected_raw)
+
+                        read_ms = WD._read_latest_report_ms(wd_direct)
+                        self.assertIsNotNone(read_ms)
+                        self.assertIsNot(type(read_ms), int)
+
+                        blocked = WD.run(include_all=False, now=20_000, write=True, policy=policy)
+                        self.assertTrue(blocked.get('write_skipped'))
+                        self.assertEqual(blocked.get('write_skip_reason'), 'unreadable_latest_report')
+                        if variant == 'chmod_000':
+                            os.chmod(dj_path, 0o600)
+                        with open(dj_path, 'rb') as fh:
+                            self.assertEqual(fh.read(), expected_raw)
+                        with open(dt_path) as fh:
+                            self.assertEqual(fh.read(), orig_txt)
+
+                        # Restoring valid latest.json lets a newer scan update both reports cleanly.
+                        with open(dj_path, 'w') as fh:
+                            json.dump({'generated_ms': 30_000, 'scope': 'all', 'examined': 2, 'flagged': 0, 'threads': []}, fh)
+                        recovered = WD.run(include_all=False, now=40_000, write=True, policy=policy)
+                        self.assertFalse(recovered.get('write_skipped'))
+                        with open(dj_path) as fh:
+                            self.assertEqual(json.load(fh)['generated_ms'], 40_000)
+                        with open(dt_path) as fh:
+                            self.assertEqual(fh.read(), WD.render(recovered))
+                finally:
+                    if os.path.exists(dj_path):
+                        os.chmod(dj_path, 0o600)
+
+    def test_watchdog_state_save_failure_never_advances_meta_and_post_state_meta_failure_blocks_resurrection(self):
+        # R5 P3-3: state.json must be written BEFORE watchdog.meta.json so a state write failure
+        # never advances meta; if _save_meta fails AFTER state.json succeeded, older scans must
+        # fail closed and reactivated unreadable cursors must never be resurrected; and a zombie
+        # cursor with _gen < meta["last_all_commit_gen"] must never be retained on read failure.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+
+        # Part A (Codex repro): inject failure writing state.json during --all omitting e2:5 ->
+        # watchdog.meta.json MUST NOT advance gen or last_all_commit_gen!
+        wd_a = os.path.join(self.tmp.name, 'wd-r5-state-write-fail')
+        real_atomic = WD._atomic_write_text
+
+        def fail_state_write(path, text):
+            if os.path.basename(path) == 'state.json':
+                raise OSError('injected state.json write failure')
+            return real_atomic(path, text)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_a}), \
+             patch.object(WD, 'bb_json', return_value=both_active), \
+             patch.object(WD, 'fetch_events', return_value=[dict(seq=5, createdAt=10_000, type='message', payload={})]):
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+        with open(os.path.join(wd_a, 'watchdog.meta.json')) as fh:
+            meta_before = json.load(fh)
+        self.assertEqual((meta_before['gen'], meta_before['last_all_commit_gen']), (1, 1))
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_a}), \
+             patch.object(WD, 'bb_json', return_value=e2_idle), \
+             patch.object(WD, 'fetch_events', return_value=[dict(seq=9, createdAt=20_000, type='message', payload={})]), \
+             patch.object(WD, '_atomic_write_text', side_effect=fail_state_write):
+            with self.assertRaises(OSError):
+                WD.run(include_all=True, now=20_000, write=True, policy=policy)
+
+        with open(os.path.join(wd_a, 'watchdog.meta.json')) as fh:
+            meta_after = json.load(fh)
+        self.assertEqual(
+            meta_after,
+            meta_before,
+            'failed state.json write must never advance watchdog.meta.json or advertise an unpersisted prune',
+        )
+        self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_a, 'state.json')).items()}, {'e1': 5, 'e2': 5})
+
+        # Part B: state.json write succeeds pruning e2:5, then _save_meta() fails -> older scan
+        # carrying e2:5 fails closed, and reactivated unreadable e2 is NEVER resurrected!
+        wd_b = os.path.join(self.tmp.name, 'wd-r5-post-state-meta-fail')
+        older_paused = threading.Event()
+        release_older = threading.Event()
+        tl = threading.local()
+        calls = {'list': 0}
+        lock = threading.Lock()
+        errors = []
+        older_out = {}
+
+        def fake_bb_json_b(args, extra=()):
+            with lock:
+                calls['list'] += 1
+                tl.step = calls['list']
+            if tl.step == 3:
+                return e2_idle
+            return both_active
+
+        def fake_fetch_b(tid, after_seq):
+            if tl.step == 1:
+                return [dict(seq=5, createdAt=10_000, type='message', payload={})]
+            if tl.step == 2:
+                if tid == 'e2':
+                    older_paused.set()
+                    assert release_older.wait(timeout=5.0)
+                return [dict(seq=5, createdAt=20_000, type='message', payload={})]
+            if tl.step == 3:
+                return [dict(seq=9, createdAt=30_000, type='message', payload={})]
+            if tid == 'e2':
+                raise RuntimeError('reactivated e2 unreadable')
+            return [dict(seq=12, createdAt=40_000, type='message', payload={})]
+
+        def run_older_b():
+            try:
+                older_out['res'] = WD.run(include_all=True, now=20_000, write=True, policy=policy)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_b}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json_b), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch_b):
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+            t_old = threading.Thread(target=run_older_b)
+            t_old.start()
+            self.assertTrue(older_paused.wait(timeout=5.0))
+
+            with patch.object(WD, '_save_meta', side_effect=OSError('injected _save_meta failure')):
+                with self.assertRaises(OSError):
+                    WD.run(include_all=True, now=30_000, write=True, policy=policy)
+
+            # state.json already reflects the prune of e2:5 before _save_meta failed.
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_b, 'state.json')).items()}, {'e1': 9})
+
+            release_older.set()
+            t_old.join(timeout=5.0)
+            self.assertFalse(t_old.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(older_out['res'].get('write_skipped'))
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_b, 'state.json')).items()}, {'e1': 9})
+
+            # Fresh scan sees reactivated e2 with an unreadable log -> flags unreadable, never resurrects e2:5.
+            res_react = WD.run(include_all=True, now=40_000, write=True, policy=policy)
+            self.assertFalse(res_react.get('write_skipped'))
+            self.assertEqual(res_react['flagged'], 1)
+            self.assertEqual(res_react['threads'][0]['thread'], 'e2')
+            self.assertEqual(res_react['threads'][0]['flags'][0]['kind'], 'unreadable')
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(os.path.join(wd_b, 'state.json')).items()}, {'e1': 12})
+
+        # Part C (belt-and-suspenders): even if a zombie cursor at _gen < last_all_commit_gen
+        # exists in state.json, failed-read retention must NEVER preserve or re-stamp it.
+        import hashlib
+        wd_c = os.path.join(self.tmp.name, 'wd-r5-zombie-cursor')
+        os.makedirs(wd_c, exist_ok=True)
+        epoch_c = 'deadbeef' * 4
+        state_c_path = os.path.join(wd_c, 'state.json')
+        with open(state_c_path, 'w') as fh:
+            json.dump({
+                'e1': dict(WD.new_tstate(), seq=9, _gen=2, _epoch=epoch_c),
+                'e2': dict(WD.new_tstate(), seq=5, _gen=1, _epoch=epoch_c),
+            }, fh)
+        with open(state_c_path, 'rb') as fh:
+            st_c = os.fstat(fh.fileno())
+            sha_c = hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(wd_c, 'watchdog.meta.json'), 'w') as fh:
+            json.dump(dict(
+                epoch_id=epoch_c,
+                gen=2,
+                last_all_commit_gen=2,
+                last_report_ms=20_000,
+                last_report_gen=2,
+                state_sha256=sha_c,
+                state_ino=st_c.st_ino,
+            ), fh)
+
+        def fetch_c(tid, after_seq):
+            if tid == 'e2':
+                raise RuntimeError('e2 log unreadable')
+            return [dict(seq=11, createdAt=30_000, type='message', payload={})]
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_c}), \
+             patch.object(WD, 'bb_json', return_value=both_active), \
+             patch.object(WD, 'fetch_events', side_effect=fetch_c):
+            res_c = WD.run(include_all=True, now=30_000, write=True, policy=policy)
+        self.assertEqual(res_c['flagged'], 1)
+        self.assertEqual(res_c['threads'][0]['thread'], 'e2')
+        self.assertEqual(
+            {k: v['seq'] for k, v in WD.load_state(os.path.join(wd_c, 'state.json')).items()},
+            {'e1': 11},
+            'cursor with _gen < meta["last_all_commit_gen"] must never be retained on failed read',
+        )
+
+    def test_watchdog_missing_required_meta_key_fails_closed(self):
+        # R5 P3-4: Deleting ANY required key (including last_report_ms / last_report_gen) from
+        # watchdog.meta.json while a scan is paused must be rejected by _read_meta_strict() and
+        # cause the paused scan to fail closed without committing or advancing generation.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        threads = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+        ]
+        required_keys = (
+            'epoch_id',
+            'gen',
+            'last_all_commit_gen',
+            'last_report_ms',
+            'last_report_gen',
+            'state_sha256',
+            'state_ino',
+        )
+
+        for missing_key in required_keys:
+            with self.subTest(missing_key=missing_key):
+                wd_dir = os.path.join(self.tmp.name, f'wd-r5-missing-key-{missing_key}')
+                meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+                state_path = os.path.join(wd_dir, 'state.json')
+                scan_paused = threading.Event()
+                release_scan = threading.Event()
+                tl = threading.local()
+                calls = {'list': 0}
+                lock = threading.Lock()
+                errors = []
+                paused_out = {}
+
+                def fake_bb_json(args, extra=()):
+                    with lock:
+                        calls['list'] += 1
+                        tl.step = calls['list']
+                    return threads
+
+                def fake_fetch(tid, after_seq):
+                    if tl.step == 1:
+                        return [dict(seq=5, createdAt=10_000, type='message', payload={})]
+                    if tl.step == 2:
+                        scan_paused.set()
+                        assert release_scan.wait(timeout=5.0)
+                        return [dict(seq=9, createdAt=20_000, type='message', payload={})]
+                    return [dict(seq=12, createdAt=30_000, type='message', payload={})]
+
+                def run_paused():
+                    try:
+                        paused_out['res'] = WD.run(include_all=True, now=20_000, write=True, policy=policy)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+                     patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+                     patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+                    WD.run(include_all=True, now=10_000, write=True, policy=policy)
+
+                    t_scan = threading.Thread(target=run_paused)
+                    t_scan.start()
+                    self.assertTrue(scan_paused.wait(timeout=5.0))
+
+                    with open(meta_path) as fh:
+                        mutated_meta = json.load(fh)
+                    del mutated_meta[missing_key]
+                    with open(meta_path, 'w') as fh:
+                        json.dump(mutated_meta, fh)
+
+                    self.assertIsNone(
+                        WD._read_meta_strict(wd_dir),
+                        f'_read_meta_strict must reject metadata missing {missing_key!r}',
+                    )
+
+                    release_scan.set()
+                    t_scan.join(timeout=5.0)
+                    self.assertFalse(t_scan.is_alive())
+                    self.assertEqual(errors, [])
+                    self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 5})
+                    with open(meta_path) as fh:
+                        self.assertEqual(json.load(fh), mutated_meta)
+                    self.assertTrue(paused_out['res'].get('write_skipped'))
+                    self.assertEqual(paused_out['res'].get('write_skip_reason'), 'meta_invalid_or_missing')
+
+                    # Subsequent fresh scan recovers cleanly into a new epoch with all keys restored.
+                    recovered = WD.run(include_all=True, now=30_000, write=True, policy=policy)
+                    self.assertFalse(recovered.get('write_skipped'))
+                    self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 12})
+                    with open(meta_path) as fh:
+                        recovered_meta = json.load(fh)
+                    self.assertEqual(set(required_keys).issubset(recovered_meta.keys()), True)
+                    self.assertEqual(recovered_meta['gen'], 1)
+
+        # Also reject malformed or inconsistent state_sha256 / state_ino values.
+        wd_bad_state = os.path.join(self.tmp.name, 'wd-r6-bad-state-binding')
+        os.makedirs(wd_bad_state, exist_ok=True)
+        bad_meta_path = os.path.join(wd_bad_state, 'watchdog.meta.json')
+        base_valid = dict(
+            epoch_id='a' * 32,
+            gen=1,
+            last_all_commit_gen=1,
+            last_report_ms=10_000,
+            last_report_gen=1,
+            state_sha256='0' * 64,
+            state_ino=42,
+        )
+        invalid_variants = (
+            dict(base_valid, state_sha256=None, state_ino=None),  # None forbidden when gen > 0
+            dict(base_valid, gen=0, last_all_commit_gen=0, last_report_ms=None, last_report_gen=0, state_sha256=None),
+            dict(base_valid, gen=0, last_all_commit_gen=0, last_report_ms=None, last_report_gen=0, state_ino=None),
+            dict(base_valid, state_sha256='z' * 64),
+            dict(base_valid, state_sha256='0' * 63),
+            dict(base_valid, state_ino=True),
+            dict(base_valid, state_ino=-1),
+        )
+        for idx, bad_meta in enumerate(invalid_variants):
+            with self.subTest(invalid_state_binding=idx):
+                with open(bad_meta_path, 'w') as fh:
+                    json.dump(bad_meta, fh)
+                self.assertIsNone(WD._read_meta_strict(wd_bad_state))
+
+    def test_watchdog_interrupted_empty_prune_meta_save_failure_never_resurrects(self):
+        # R6 P3: Exact Codex R5 repro (10,000 / 20,000 / 21,000 / 30,000 / 35,000 ms):
+        # Seed empty full scan -> pause priority scan discovering untracked e2:5 -> commit another
+        # priority inserting e2:5 -> start empty full scan at 30,000 ms -> let priority at 35,000 ms
+        # publish first -> resume full scan persisting state.json={} then fail _save_meta() ->
+        # older 20,000 ms priority scan MUST fail closed (never resurrect e2:5), and fresh full scan
+        # with reactivated unreadable e2 MUST rotate epoch and never retain e2:5.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        no_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='idle'),
+        ]
+        e2_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='active'),
+        ]
+        e1_and_e2_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e1', 'Exec prio 1', 'c1'), status='active'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-r6-empty-prune-meta-fail')
+        state_path = os.path.join(wd_dir, 'state.json')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        latest_path = os.path.join(wd_dir, 'latest.json')
+        tl = threading.local()
+        prio_paused = threading.Event()
+        release_prio = threading.Event()
+        full_paused = threading.Event()
+        release_full = threading.Event()
+        prio_errors = []
+        full_errors = []
+        prio_out = {}
+        real_save_meta = WD._save_meta
+
+        def guarded_save_meta(d, meta):
+            if getattr(tl, 'fail_meta_save', False):
+                raise OSError('injected _save_meta failure after empty prune')
+            return real_save_meta(d, meta)
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            role = tl.role
+            if role in ('seed', 'prio_35k'):
+                return no_active
+            if role in ('paused_prio', 'insert_e2_prio'):
+                return e2_active
+            if role == 'empty_full':
+                full_paused.set()
+                assert release_full.wait(timeout=5.0), 'timed out waiting for prio_35k'
+                tl.fail_meta_save = True
+                return no_active
+            if role == 'reactivated_full':
+                return e1_and_e2_active
+            raise AssertionError(f'unexpected role: {role}')
+
+        def fake_fetch(tid, after_seq):
+            role = tl.role
+            if role == 'paused_prio':
+                if tid == 'e2':
+                    prio_paused.set()
+                    assert release_prio.wait(timeout=5.0), 'timed out waiting to release paused_prio'
+                    return [dict(seq=5, createdAt=20_000, type='message', payload={})]
+            if role == 'insert_e2_prio':
+                if tid == 'e2':
+                    return [dict(seq=5, createdAt=21_000, type='message', payload={})]
+            if role == 'reactivated_full':
+                if tid == 'e2':
+                    raise RuntimeError('reactivated e2 unreadable')
+                if tid == 'e1':
+                    return [dict(seq=11, createdAt=40_000, type='message', payload={})]
+            return []
+
+        def run_paused_prio():
+            try:
+                tl.role = 'paused_prio'
+                prio_out['res'] = WD.run(include_all=False, now=20_000, write=True, policy=policy)
+            except BaseException as exc:
+                prio_errors.append(exc)
+
+        def run_empty_full():
+            try:
+                tl.role = 'empty_full'
+                WD.run(include_all=True, now=30_000, write=True, policy=policy)
+            except BaseException as exc:
+                full_errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch), \
+             patch.object(WD, '_save_meta', side_effect=guarded_save_meta):
+            # 1. Seed empty full scan at 10,000 ms.
+            tl.role = 'seed'
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+            self.assertEqual(WD.load_state(state_path), {})
+
+            # 2. Pause priority scan at 20,000 ms after discovering previously untracked e2.
+            t_prio = threading.Thread(target=run_paused_prio)
+            t_prio.start()
+            self.assertTrue(prio_paused.wait(timeout=5.0))
+
+            # 3. Commit another priority scan inserting e2:5 at 21,000 ms.
+            tl.role = 'insert_e2_prio'
+            WD.run(include_all=False, now=21_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e2': 5})
+
+            # 4. Start empty full scan at 30,000 ms; allow priority scan at 35,000 ms to publish first.
+            t_full = threading.Thread(target=run_empty_full)
+            t_full.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            tl.role = 'prio_35k'
+            WD.run(include_all=False, now=35_000, write=True, policy=policy)
+            with open(latest_path) as fh:
+                self.assertEqual(json.load(fh)['generated_ms'], 35_000)
+
+            # 5. Resume empty full scan: state.json={} persists, then _save_meta() fails.
+            release_full.set()
+            t_full.join(timeout=5.0)
+            self.assertFalse(t_full.is_alive())
+            self.assertEqual(len(full_errors), 1)
+            self.assertIsInstance(full_errors[0], OSError)
+            self.assertEqual(WD.load_state(state_path), {})
+            with open(latest_path) as fh:
+                self.assertEqual(json.load(fh)['generated_ms'], 35_000)
+            with open(meta_path) as fh:
+                epoch_before_resume = json.load(fh)['epoch_id']
+
+            # 6. Resume older 20,000 ms priority scan -> MUST fail closed and keep state.json={}.
+            release_prio.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(prio_errors, [])
+            self.assertEqual(
+                WD.load_state(state_path),
+                {},
+                'older priority scan must never resurrect e2:5 after interrupted empty prune (_save_meta failure)',
+            )
+            self.assertTrue(prio_out['res'].get('write_skipped'))
+            self.assertEqual(prio_out['res'].get('write_skip_reason'), 'state_meta_mismatch')
+
+            # 7. Reactivate e2 with an unreadable log -> fresh full scan rotates epoch and never retains e2:5.
+            tl.role = 'reactivated_full'
+            res_fresh = WD.run(include_all=True, now=40_000, write=True, policy=policy)
+            self.assertFalse(res_fresh.get('write_skipped'))
+            self.assertEqual(res_fresh['flagged'], 1)
+            self.assertEqual(res_fresh['threads'][0]['thread'], 'e2')
+            self.assertEqual(res_fresh['threads'][0]['flags'][0]['kind'], 'unreadable')
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(state_path).items()},
+                {'e1': 11},
+                'fresh full scan must never retain resurrected e2:5',
+            )
+            with open(meta_path) as fh:
+                epoch_after_recovery = json.load(fh)['epoch_id']
+            self.assertNotEqual(epoch_after_recovery, epoch_before_resume)
+
+    def test_watchdog_interrupted_empty_prune_latest_json_failure_never_resurrects(self):
+        # R6 P3: Exact Codex R5 repro with latest.json write failure after empty _save_state():
+        # watchdog.meta.json must commit state generation & state identity BEFORE writing latest.json,
+        # so an injected latest.json failure leaves zero state/meta skew and permanently fences out
+        # the older paused priority scan carrying e2:5.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        no_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='idle'),
+        ]
+        e2_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='active'),
+        ]
+        e1_and_e2_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e1', 'Exec prio 1', 'c1'), status='active'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-r6-empty-prune-latest-fail')
+        state_path = os.path.join(wd_dir, 'state.json')
+        latest_path = os.path.join(wd_dir, 'latest.json')
+        tl = threading.local()
+        prio_paused = threading.Event()
+        release_prio = threading.Event()
+        full_paused = threading.Event()
+        release_full = threading.Event()
+        prio_errors = []
+        full_errors = []
+        prio_out = {}
+        real_atomic = WD._atomic_write_text
+
+        def guarded_atomic_write(path, text):
+            if getattr(tl, 'fail_latest_json', False) and os.path.basename(path) == 'latest.json':
+                raise OSError('injected latest.json write failure after empty prune')
+            return real_atomic(path, text)
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            role = tl.role
+            if role in ('seed', 'prio_30k'):
+                return no_active
+            if role in ('paused_prio', 'insert_e2_prio'):
+                return e2_active
+            if role == 'empty_full':
+                full_paused.set()
+                assert release_full.wait(timeout=5.0), 'timed out waiting for prio_30k'
+                tl.fail_latest_json = True
+                return no_active
+            if role == 'reactivated_full':
+                return e1_and_e2_active
+            raise AssertionError(f'unexpected role: {role}')
+
+        def fake_fetch(tid, after_seq):
+            role = tl.role
+            if role == 'paused_prio':
+                if tid == 'e2':
+                    prio_paused.set()
+                    assert release_prio.wait(timeout=5.0), 'timed out waiting to release paused_prio'
+                    return [dict(seq=5, createdAt=20_000, type='message', payload={})]
+            if role == 'insert_e2_prio':
+                if tid == 'e2':
+                    return [dict(seq=5, createdAt=21_000, type='message', payload={})]
+            if role == 'reactivated_full':
+                if tid == 'e2':
+                    raise RuntimeError('reactivated e2 unreadable')
+                if tid == 'e1':
+                    return [dict(seq=11, createdAt=40_000, type='message', payload={})]
+            return []
+
+        def run_paused_prio():
+            try:
+                tl.role = 'paused_prio'
+                prio_out['res'] = WD.run(include_all=False, now=20_000, write=True, policy=policy)
+            except BaseException as exc:
+                prio_errors.append(exc)
+
+        def run_empty_full():
+            try:
+                tl.role = 'empty_full'
+                WD.run(include_all=True, now=35_000, write=True, policy=policy)
+            except BaseException as exc:
+                full_errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch), \
+             patch.object(WD, '_atomic_write_text', side_effect=guarded_atomic_write):
+            # 1. Seed empty full scan at 10,000 ms.
+            tl.role = 'seed'
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+            self.assertEqual(WD.load_state(state_path), {})
+
+            # 2. Pause priority scan at 20,000 ms after discovering previously untracked e2.
+            t_prio = threading.Thread(target=run_paused_prio)
+            t_prio.start()
+            self.assertTrue(prio_paused.wait(timeout=5.0))
+
+            # 3. Commit another priority scan inserting e2:5 at 21,000 ms.
+            tl.role = 'insert_e2_prio'
+            WD.run(include_all=False, now=21_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e2': 5})
+
+            # 4. Start empty full scan at 35,000 ms; allow priority scan at 30,000 ms to publish first.
+            t_full = threading.Thread(target=run_empty_full)
+            t_full.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            tl.role = 'prio_30k'
+            WD.run(include_all=False, now=30_000, write=True, policy=policy)
+            with open(latest_path) as fh:
+                self.assertEqual(json.load(fh)['generated_ms'], 30_000)
+
+            # 5. Resume empty full scan: state.json={} persists, then latest.json write fails.
+            release_full.set()
+            t_full.join(timeout=5.0)
+            self.assertFalse(t_full.is_alive())
+            self.assertEqual(len(full_errors), 1)
+            self.assertIsInstance(full_errors[0], OSError)
+            self.assertEqual(WD.load_state(state_path), {})
+            with open(latest_path) as fh:
+                self.assertEqual(json.load(fh)['generated_ms'], 30_000)
+
+            # 6. Resume older 20,000 ms priority scan -> MUST fail closed and keep state.json={}.
+            release_prio.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(prio_errors, [])
+            self.assertEqual(
+                WD.load_state(state_path),
+                {},
+                'older priority scan must never resurrect e2:5 after latest.json write failure during empty prune',
+            )
+            self.assertTrue(prio_out['res'].get('write_skipped'))
+            self.assertEqual(prio_out['res'].get('write_skip_reason'), 'superseded_by_all_scan')
+
+            # 7. Reactivate e2 with an unreadable log -> fresh full scan keeps {} / {'e1': 11} without e2:5.
+            tl.role = 'reactivated_full'
+            res_fresh = WD.run(include_all=True, now=40_000, write=True, policy=policy)
+            self.assertFalse(res_fresh.get('write_skipped'))
+            self.assertEqual(res_fresh['flagged'], 1)
+            self.assertEqual(res_fresh['threads'][0]['thread'], 'e2')
+            self.assertEqual(res_fresh['threads'][0]['flags'][0]['kind'], 'unreadable')
+            self.assertEqual(
+                {k: v['seq'] for k, v in WD.load_state(state_path).items()},
+                {'e1': 11},
+                'fresh full scan must never retain resurrected e2:5',
+            )
+
+    def test_watchdog_interrupted_empty_to_empty_prune_meta_save_failure_caught_by_inode(self):
+        # R6 P3: Even when state.json transitions {} -> {} (identical bytes & identical SHA-256!)
+        # and _save_meta() fails immediately after _save_state(), POSIX st_ino replacement catches
+        # the uncommitted empty prune so older paused priority scans fail closed and fresh scans
+        # rotate epoch cleanly.
+        import threading
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        no_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='idle'),
+        ]
+        e2_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='active'),
+        ]
+        e1_and_e2_active = [
+            thread('c1', 'Prio | coordinator'),
+            dict(thread('e1', 'Exec prio 1', 'c1'), status='active'),
+            dict(thread('e2', 'Exec prio', 'c1'), status='active'),
+        ]
+        wd_dir = os.path.join(self.tmp.name, 'wd-r6-empty-to-empty-inode')
+        state_path = os.path.join(wd_dir, 'state.json')
+        meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+        tl = threading.local()
+        prio_paused = threading.Event()
+        release_prio = threading.Event()
+        full_paused = threading.Event()
+        release_full = threading.Event()
+        prio_errors = []
+        full_errors = []
+        prio_out = {}
+        real_save_meta = WD._save_meta
+
+        def guarded_save_meta(d, meta):
+            if getattr(tl, 'fail_meta_save', False):
+                raise OSError('injected _save_meta failure on empty->empty prune')
+            return real_save_meta(d, meta)
+
+        def fake_bb_json(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            role = tl.role
+            if role in ('seed', 'prio_35k'):
+                return no_active
+            if role == 'paused_prio':
+                return e2_active
+            if role == 'empty_full':
+                full_paused.set()
+                assert release_full.wait(timeout=5.0), 'timed out waiting for prio_35k'
+                tl.fail_meta_save = True
+                return no_active
+            if role == 'reactivated_full':
+                return e1_and_e2_active
+            raise AssertionError(f'unexpected role: {role}')
+
+        def fake_fetch(tid, after_seq):
+            role = tl.role
+            if role == 'paused_prio':
+                if tid == 'e2':
+                    prio_paused.set()
+                    assert release_prio.wait(timeout=5.0), 'timed out waiting to release paused_prio'
+                    return [dict(seq=5, createdAt=20_000, type='message', payload={})]
+            if role == 'reactivated_full':
+                if tid == 'e2':
+                    raise RuntimeError('reactivated e2 unreadable')
+                if tid == 'e1':
+                    return [dict(seq=11, createdAt=40_000, type='message', payload={})]
+            return []
+
+        def run_paused_prio():
+            try:
+                tl.role = 'paused_prio'
+                prio_out['res'] = WD.run(include_all=False, now=20_000, write=True, policy=policy)
+            except BaseException as exc:
+                prio_errors.append(exc)
+
+        def run_empty_full():
+            try:
+                tl.role = 'empty_full'
+                WD.run(include_all=True, now=30_000, write=True, policy=policy)
+            except BaseException as exc:
+                full_errors.append(exc)
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch), \
+             patch.object(WD, '_save_meta', side_effect=guarded_save_meta):
+            # 1. Seed empty full scan at 10,000 ms (state.json = {}).
+            tl.role = 'seed'
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+
+            # 2. Pause priority scan at 20,000 ms carrying previously untracked e2:5.
+            t_prio = threading.Thread(target=run_paused_prio)
+            t_prio.start()
+            self.assertTrue(prio_paused.wait(timeout=5.0))
+
+            # 3. Start empty full scan at 30,000 ms; let empty priority at 35,000 ms publish first.
+            t_full = threading.Thread(target=run_empty_full)
+            t_full.start()
+            self.assertTrue(full_paused.wait(timeout=5.0))
+
+            tl.role = 'prio_35k'
+            WD.run(include_all=False, now=35_000, write=True, policy=policy)
+            with open(state_path, 'rb') as fh:
+                bytes_before = fh.read()
+            self.assertEqual(bytes_before, b'{}')
+            ino_before = os.stat(state_path).st_ino
+            with open(meta_path) as fh:
+                epoch_before = json.load(fh)['epoch_id']
+
+            # 4. Resume empty full scan: replaces {} -> {} (identical bytes, new st_ino!), then fails _save_meta().
+            release_full.set()
+            t_full.join(timeout=5.0)
+            self.assertFalse(t_full.is_alive())
+            self.assertEqual(len(full_errors), 1)
+            self.assertIsInstance(full_errors[0], OSError)
+            with open(state_path, 'rb') as fh:
+                bytes_after = fh.read()
+            self.assertEqual(bytes_after, bytes_before)
+            self.assertNotEqual(os.stat(state_path).st_ino, ino_before)
+
+            # 5. Resume older priority scan -> state_ino mismatch MUST fail closed despite identical SHA-256!
+            release_prio.set()
+            t_prio.join(timeout=5.0)
+            self.assertFalse(t_prio.is_alive())
+            self.assertEqual(prio_errors, [])
+            self.assertEqual(
+                WD.load_state(state_path),
+                {},
+                'identical-bytes {} -> {} interrupted empty prune must still fence older priority scan via st_ino',
+            )
+            self.assertTrue(prio_out['res'].get('write_skipped'))
+            self.assertEqual(prio_out['res'].get('write_skip_reason'), 'state_meta_mismatch')
+
+            # 6. Fresh full scan detects st_ino drift, rotates epoch, and keeps e2 unresurrected.
+            tl.role = 'reactivated_full'
+            res_fresh = WD.run(include_all=True, now=40_000, write=True, policy=policy)
+            self.assertFalse(res_fresh.get('write_skipped'))
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 11})
+            with open(meta_path) as fh:
+                recovered_meta = json.load(fh)
+            self.assertNotEqual(recovered_meta['epoch_id'], epoch_before)
+            self.assertEqual(recovered_meta['state_ino'], os.stat(state_path).st_ino)
+
+    def test_watchdog_state_rollback_against_newer_meta_never_resurrects_pruned_cursor(self):
+        # R7 P3: Exact 4-step Codex R6 repro (10/10 iterations):
+        # 1. At 10,000 ms, full (--all) scan commits e1:7 and e2:5; save state.json bytes.
+        # 2. At 20,000 ms, full (--all) scan prunes e2, advancing last_all_commit_gen to 2.
+        # 3. Restore Step 1 state.json bytes while retaining Step 2 watchdog.meta.json.
+        # 4. At 30,000 ms, reactivate e2 with an unreadable event log and advance e1 to 11 ->
+        #    drift recovery must strip pre-prune rolled-back cursors before epoch rotation so e2
+        #    fetches from offset 0 (not 5) and final cursors are {'e1': 11} without e2.
+        import hashlib
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        both_active = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other', 'c2'), status='idle'),
+        ]
+
+        for iteration in range(10):
+            with self.subTest(iteration=iteration):
+                wd_dir = os.path.join(self.tmp.name, f'wd-r7-state-rollback-{iteration}')
+                state_path = os.path.join(wd_dir, 'state.json')
+                meta_path = os.path.join(wd_dir, 'watchdog.meta.json')
+                phase = {'step': 0}
+                step4_offsets = {}
+
+                def fake_bb_json(args, extra=()):
+                    if args[:2] != ['thread', 'list']:
+                        raise AssertionError(f'unexpected bb_json: {args}')
+                    if phase['step'] == 2:
+                        return e2_idle
+                    return both_active
+
+                def fake_fetch(tid, after_seq):
+                    step = phase['step']
+                    if step == 1:
+                        if tid == 'e1':
+                            return [dict(seq=7, createdAt=10_000, type='message', payload={})]
+                        if tid == 'e2':
+                            return [dict(seq=5, createdAt=10_000, type='message', payload={})]
+                    if step == 2:
+                        if tid == 'e1':
+                            return [dict(seq=9, createdAt=20_000, type='message', payload={})]
+                    if step == 4:
+                        step4_offsets[tid] = after_seq
+                        if tid == 'e2':
+                            raise RuntimeError('reactivated e2 unreadable')
+                        if tid == 'e1':
+                            evs = [
+                                dict(seq=7, createdAt=10_000, type='message', payload={}),
+                                dict(seq=9, createdAt=20_000, type='message', payload={}),
+                                dict(seq=11, createdAt=30_000, type='message', payload={}),
+                            ]
+                            return [ev for ev in evs if ev['seq'] > after_seq]
+                    return []
+
+                with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_dir}), \
+                     patch.object(WD, 'bb_json', side_effect=fake_bb_json), \
+                     patch.object(WD, 'fetch_events', side_effect=fake_fetch):
+                    # 1. At 10,000 ms, commit full scan with e1:7 and e2:5; save state.json bytes.
+                    phase['step'] = 1
+                    WD.run(include_all=True, now=10_000, write=True, policy=policy)
+                    self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 7, 'e2': 5})
+                    with open(state_path, 'rb') as fh:
+                        step1_state_bytes = fh.read()
+
+                    # 2. At 20,000 ms, commit full scan pruning e2, advancing last_all_commit_gen to 2.
+                    phase['step'] = 2
+                    WD.run(include_all=True, now=20_000, write=True, policy=policy)
+                    self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_path).items()}, {'e1': 9})
+                    with open(meta_path) as fh:
+                        step2_meta = json.load(fh)
+                    self.assertEqual(step2_meta['last_all_commit_gen'], 2)
+
+                    # 3. Restore Step 1 state.json bytes while retaining Step 2 watchdog.meta.json
+                    #    (alternate in-place overwrite and atomic replace across iterations).
+                    if iteration % 2 == 0:
+                        with open(state_path, 'wb') as fh:
+                            fh.write(step1_state_bytes)
+                    else:
+                        tmp_restore = state_path + '.restore'
+                        with open(tmp_restore, 'wb') as fh:
+                            fh.write(step1_state_bytes)
+                        os.replace(tmp_restore, state_path)
+
+                    # 4. At 30,000 ms, reactivate e2 (unreadable) and advance e1 to 11.
+                    phase['step'] = 4
+                    res = WD.run(include_all=True, now=30_000, write=True, policy=policy)
+
+                self.assertFalse(res.get('write_skipped'))
+                self.assertEqual(
+                    step4_offsets.get('e2'),
+                    0,
+                    'reactivated pruned e2 must fetch from offset 0 after state rollback, never 5',
+                )
+                self.assertEqual(res['flagged'], 1)
+                self.assertEqual(res['threads'][0]['thread'], 'e2')
+                self.assertEqual(res['threads'][0]['flags'][0]['kind'], 'unreadable')
+                final_state = WD.load_state(state_path)
+                self.assertEqual(
+                    {k: v['seq'] for k, v in final_state.items()},
+                    {'e1': 11},
+                    'state rollback against newer watchdog.meta.json must never resurrect pruned e2:5',
+                )
+                self.assertNotIn('e2', final_state)
+                with open(meta_path) as fh:
+                    step4_meta = json.load(fh)
+                self.assertNotEqual(step4_meta['epoch_id'], step2_meta['epoch_id'])
+                with open(state_path, 'rb') as fh:
+                    st = os.fstat(fh.fileno())
+                    sha = hashlib.sha256(fh.read()).hexdigest()
+                self.assertEqual(step4_meta['state_ino'], st.st_ino)
+                self.assertEqual(step4_meta['state_sha256'], sha)
+
+    def test_watchdog_drift_recovery_preserves_forward_cursors_and_handles_corrupt_state(self):
+        # R7 P3 companion:
+        # Part A: Forward interrupted commit (_save_state wrote _gen=3 while keeping surviving _gen=2
+        #         cursor, then _save_meta failed against last_all_commit_gen=2) -> drift recovery
+        #         rotates epoch WITHOUT dropping valid _gen >= prev_prune_gen cursors.
+        # Part B: Foreign-epoch or legacy (missing _epoch/_gen) rolled-back cursors are stripped
+        #         immediately even if the recovery scan is priority-only (include_all=False).
+        # Part C: Corrupt / non-dict state.json during drift recovery never crashes _ensure_meta or run().
+        from unittest.mock import patch
+
+        policy = self.use([('coordinators = []', 'coordinators = ["Prio |"]')])
+        all_three = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other 2', 'c2'), status='active'),
+            dict(thread('e3', 'Exec other 3', 'c2'), status='active'),
+        ]
+        e2_idle = [
+            thread('c1', 'Prio | coordinator'),
+            thread('c2', 'Other coordinator'),
+            dict(thread('e1', 'Exec prio', 'c1'), status='active'),
+            dict(thread('e2', 'Exec other 2', 'c2'), status='idle'),
+            dict(thread('e3', 'Exec other 3', 'c2'), status='active'),
+        ]
+
+        # Part A: Forward interrupted commit preserves surviving _gen >= prev_prune_gen cursors.
+        wd_fwd = os.path.join(self.tmp.name, 'wd-r7-forward-drift')
+        state_fwd = os.path.join(wd_fwd, 'state.json')
+        meta_fwd = os.path.join(wd_fwd, 'watchdog.meta.json')
+        phase = {'step': 0}
+        fwd_offsets = {}
+
+        def fake_bb_fwd(args, extra=()):
+            if args[:2] != ['thread', 'list']:
+                raise AssertionError(f'unexpected bb_json: {args}')
+            if phase['step'] == 1:
+                return all_three
+            return e2_idle
+
+        def fake_fetch_fwd(tid, after_seq):
+            step = phase['step']
+            if step == 1:
+                seqs = {'e1': 7, 'e2': 5, 'e3': 4}
+                return [dict(seq=seqs[tid], createdAt=10_000, type='message', payload={})]
+            if step == 2:
+                if tid == 'e1':
+                    return [dict(seq=9, createdAt=20_000, type='message', payload={})]
+                return []
+            if step == 3:
+                if tid == 'e1':
+                    return [dict(seq=10, createdAt=25_000, type='message', payload={})]
+                return []
+            if step == 4:
+                fwd_offsets[tid] = after_seq
+                if tid == 'e3':
+                    raise RuntimeError('temporary e3 read error')
+                if tid == 'e1':
+                    return [dict(seq=12, createdAt=30_000, type='message', payload={})]
+            return []
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_fwd}), \
+             patch.object(WD, 'bb_json', side_effect=fake_bb_fwd), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch_fwd):
+            phase['step'] = 1
+            WD.run(include_all=True, now=10_000, write=True, policy=policy)
+            phase['step'] = 2
+            WD.run(include_all=True, now=20_000, write=True, policy=policy)
+            self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_fwd).items()}, {'e1': 9, 'e3': 4})
+            with open(meta_fwd) as fh:
+                meta_before = json.load(fh)
+            self.assertEqual((meta_before['gen'], meta_before['last_all_commit_gen']), (2, 2))
+
+            # Step 3: Priority scan writes e1:10 (_gen=3) and keeps e3:4 (_gen=2), then fails _save_meta().
+            phase['step'] = 3
+            real_save_meta = WD._save_meta
+
+            def fail_commit_meta(d, meta):
+                if meta['gen'] == 3:
+                    raise OSError('injected _save_meta failure after forward priority commit')
+                return real_save_meta(d, meta)
+
+            with patch.object(WD, '_save_meta', side_effect=fail_commit_meta):
+                with self.assertRaises(OSError):
+                    WD.run(include_all=False, now=25_000, write=True, policy=policy)
+
+            drifted = WD.load_state(state_fwd)
+            self.assertEqual({k: (v['seq'], v['_gen']) for k, v in drifted.items()}, {'e1': (10, 3), 'e3': (4, 2)})
+
+            # Step 4: Fresh full scan recovers from forward drift; e1:10 (_gen=3) and e3:4 (_gen=2)
+            # BOTH satisfy _gen >= prev_prune_gen (2) and MUST be preserved.
+            phase['step'] = 4
+            res_fwd = WD.run(include_all=True, now=30_000, write=True, policy=policy)
+
+        self.assertFalse(res_fwd.get('write_skipped'))
+        self.assertEqual(fwd_offsets, {'e1': 10, 'e3': 4})
+        self.assertEqual(res_fwd['flagged'], 1)
+        self.assertEqual(res_fwd['threads'][0]['thread'], 'e3')
+        self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_fwd).items()}, {'e1': 12, 'e3': 4})
+        with open(meta_fwd) as fh:
+            meta_after = json.load(fh)
+        self.assertNotEqual(meta_after['epoch_id'], meta_before['epoch_id'])
+
+        # Part B: Foreign-epoch and legacy (missing _epoch/_gen) rolled-back cursors are stripped
+        # immediately even when recovery runs as a priority-only scan (include_all=False).
+        wd_foreign = os.path.join(self.tmp.name, 'wd-r7-foreign-rollback')
+        state_foreign = os.path.join(wd_foreign, 'state.json')
+        meta_foreign = os.path.join(wd_foreign, 'watchdog.meta.json')
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_foreign}), \
+             patch.object(WD, 'bb_json', return_value=e2_idle), \
+             patch.object(WD, 'fetch_events', return_value=[dict(seq=9, createdAt=20_000, type='message', payload={})]):
+            WD.run(include_all=True, now=20_000, write=True, policy=policy)
+        with open(meta_foreign) as fh:
+            foreign_meta = json.load(fh)
+        self.assertEqual(foreign_meta['last_all_commit_gen'], 1)
+        with open(state_foreign, 'w') as fh:
+            json.dump({
+                'e1': dict(WD.new_tstate(), seq=9, _gen=1, _epoch=foreign_meta['epoch_id']),
+                'e2': dict(WD.new_tstate(), seq=5, _gen=99, _epoch='0' * 32),  # foreign epoch
+                'e4': dict(WD.new_tstate(), seq=3),  # legacy missing _epoch/_gen
+                'e5': dict(WD.new_tstate(), seq=6, _gen=0, _epoch=foreign_meta['epoch_id']),  # same-epoch pre-prune
+                'e6': 'corrupt-non-dict',  # non-dict cursor entry
+            }, fh)
+        prio_offsets = {}
+
+        def fake_fetch_foreign(tid, after_seq):
+            prio_offsets[tid] = after_seq
+            return [dict(seq=11, createdAt=30_000, type='message', payload={})]
+
+        with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_foreign}), \
+             patch.object(WD, 'bb_json', return_value=e2_idle), \
+             patch.object(WD, 'fetch_events', side_effect=fake_fetch_foreign):
+            res_prio = WD.run(include_all=False, now=30_000, write=True, policy=policy)
+        self.assertFalse(res_prio.get('write_skipped'))
+        self.assertEqual(prio_offsets, {'e1': 9})
+        self.assertEqual({k: v['seq'] for k, v in WD.load_state(state_foreign).items()}, {'e1': 11})
+
+        # Part C: Corrupt / non-dict state.json during drift recovery must fail closed cleanly without crashing.
+        for label, bad_payload in (('corrupt_json', '{not-json'), ('non_dict_json', '[1, 2, 3]')):
+            with self.subTest(bad_state=label):
+                wd_bad = os.path.join(self.tmp.name, f'wd-r7-bad-state-{label}')
+                state_bad = os.path.join(wd_bad, 'state.json')
+                with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_bad}), \
+                     patch.object(WD, 'bb_json', return_value=e2_idle), \
+                     patch.object(WD, 'fetch_events', return_value=[dict(seq=9, createdAt=20_000, type='message', payload={})]):
+                    WD.run(include_all=True, now=20_000, write=True, policy=policy)
+                with open(state_bad, 'w') as fh:
+                    fh.write(bad_payload)
+                self.assertIsNone(WD._ensure_meta(wd_bad))
+                with patch.dict(os.environ, {'EXECUTOR_WATCHDOG_DIR': wd_bad}), \
+                     patch.object(WD, 'bb_json', return_value=e2_idle), \
+                     patch.object(WD, 'fetch_events', return_value=[dict(seq=11, createdAt=30_000, type='message', payload={})]):
+                    res_bad = WD.run(include_all=True, now=30_000, write=True, policy=policy)
+                self.assertTrue(res_bad.get('write_skipped'))
+                self.assertEqual(res_bad.get('write_skip_reason'), 'unreadable_state')
+
 
 if __name__ == '__main__':
     unittest.main()
