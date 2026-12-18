@@ -574,6 +574,14 @@ async function runDispatchAttempt(
           if (getThread(tx, thread.id)?.status !== thread.status) {
             throw new DispatchThreadStatusChangedError();
           }
+          if (
+            payload.mode !== "start" &&
+            deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(
+              thread.id,
+            )
+          ) {
+            throw new DispatchThreadStatusChangedError();
+          }
           if (claimed !== null) {
             consumeClaimedRows(
               claimed,
@@ -883,6 +891,12 @@ async function reattemptDispatchForThreadChange(
   }
   if (run.reattempted) {
     ensureThreadIsWritable(thread, true);
+    if (
+      args.payload.mode !== "start" &&
+      deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(thread.id)
+    ) {
+      return waitOn({ kind: "interaction" }, null);
+    }
     const outcome = waitOn({ kind: "thread-busy" }, null);
     deps.logger.info(
       {
